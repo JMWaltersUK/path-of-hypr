@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, Image, Label, Orientation,
+    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, Grid, Image, Label, Orientation,
     PolicyType, ScrolledWindow, Separator, SizeGroup, SizeGroupMode, ToggleButton, gdk, glib,
 };
 use tracing::warn;
@@ -539,22 +539,62 @@ impl ItemView {
             ctrl
         });
 
-        // Base item properties (armour/evasion/ES/block/spirit/weapon DPS/sockets/quality/gem level).
+        // Base item properties in a compact 2-column grid above the affix sections.
+        let props_grid = Grid::builder()
+            .column_homogeneous(true)
+            .column_spacing(6)
+            .row_spacing(5)
+            .hexpand(true)
+            .build();
+        let mut prop_idx = 0i32;
+
         let props = &item.properties;
-        controls.armour = props.armour.map(|v| append_prop_row(&self.affixes_box, "Armour", &v.to_string()));
-        controls.evasion = props.evasion.map(|v| append_prop_row(&self.affixes_box, "Evasion", &v.to_string()));
-        controls.energy_shield = props.energy_shield.map(|v| append_prop_row(&self.affixes_box, "Energy Shield", &v.to_string()));
-        controls.block_chance = props.block_chance.map(|v| append_prop_row(&self.affixes_box, "Block Chance %", &v.to_string()));
-        controls.spirit = props.spirit.map(|v| append_prop_row(&self.affixes_box, "Spirit", &v.to_string()));
-        controls.total_dps = props.total_dps.map(|v| append_prop_row(&self.affixes_box, "Total DPS", &format_number(v)));
-        controls.physical_dps = props.physical_dps.map(|v| append_prop_row(&self.affixes_box, "Physical DPS", &format_number(v)));
-        controls.elemental_dps = props.elemental_dps.map(|v| append_prop_row(&self.affixes_box, "Elemental DPS", &format_number(v)));
-        controls.attacks_per_second = props.attacks_per_second.map(|v| append_prop_row(&self.affixes_box, "Attacks / Sec", &format_number(v)));
-        controls.crit_chance = props.crit_chance.map(|v| append_prop_row(&self.affixes_box, "Crit Chance %", &format_number(v)));
-        controls.sockets = props.sockets.map(|v| append_prop_row(&self.affixes_box, "Augment Sockets", &v.to_string()));
-        controls.quality = props.quality.map(|v| append_prop_row(&self.affixes_box, "Quality %", &v.to_string()));
-        controls.gem_level = props.gem_level.map(|v| append_prop_row(&self.affixes_box, "Gem Level", &v.to_string()));
-        controls.waystone_tier = props.waystone_tier.map(|v| append_prop_row(&self.affixes_box, "Waystone Tier", &v.to_string()));
+        controls.armour = props
+            .armour
+            .map(|v| attach_prop_cell(&props_grid, &mut prop_idx, "Armour", &v.to_string()));
+        controls.evasion = props
+            .evasion
+            .map(|v| attach_prop_cell(&props_grid, &mut prop_idx, "Evasion", &v.to_string()));
+        controls.energy_shield = props.energy_shield.map(|v| {
+            attach_prop_cell(&props_grid, &mut prop_idx, "Energy Shield", &v.to_string())
+        });
+        controls.block_chance = props
+            .block_chance
+            .map(|v| attach_prop_cell(&props_grid, &mut prop_idx, "Block %", &v.to_string()));
+        controls.spirit = props
+            .spirit
+            .map(|v| attach_prop_cell(&props_grid, &mut prop_idx, "Spirit", &v.to_string()));
+        controls.total_dps = props.total_dps.map(|v| {
+            attach_prop_cell(&props_grid, &mut prop_idx, "Total DPS", &format_number(v))
+        });
+        controls.physical_dps = props.physical_dps.map(|v| {
+            attach_prop_cell(&props_grid, &mut prop_idx, "Phys DPS", &format_number(v))
+        });
+        controls.elemental_dps = props.elemental_dps.map(|v| {
+            attach_prop_cell(&props_grid, &mut prop_idx, "Ele DPS", &format_number(v))
+        });
+        controls.attacks_per_second = props.attacks_per_second.map(|v| {
+            attach_prop_cell(&props_grid, &mut prop_idx, "APS", &format_number(v))
+        });
+        controls.crit_chance = props.crit_chance.map(|v| {
+            attach_prop_cell(&props_grid, &mut prop_idx, "Crit %", &format_number(v))
+        });
+        controls.sockets = props
+            .sockets
+            .map(|v| attach_prop_cell(&props_grid, &mut prop_idx, "Sockets", &v.to_string()));
+        controls.quality = props
+            .quality
+            .map(|v| attach_prop_cell(&props_grid, &mut prop_idx, "Quality %", &v.to_string()));
+        controls.gem_level = props
+            .gem_level
+            .map(|v| attach_prop_cell(&props_grid, &mut prop_idx, "Gem Lvl", &v.to_string()));
+        controls.waystone_tier = props.waystone_tier.map(|v| {
+            attach_prop_cell(&props_grid, &mut prop_idx, "Tier", &v.to_string())
+        });
+
+        if prop_idx > 0 {
+            self.affixes_box.append(&props_grid);
+        }
 
         *self.base_controls.borrow_mut() = controls;
 
@@ -900,10 +940,69 @@ impl ItemView {
     }
 }
 
-fn append_prop_row(container: &GtkBox, label_text: &str, default_value: &str) -> LevelFilterControl {
-    let (row, ctrl) = build_numeric_row(label_text, default_value);
-    container.append(&row);
+fn attach_prop_cell(
+    grid: &Grid,
+    idx: &mut i32,
+    label_text: &str,
+    default_value: &str,
+) -> LevelFilterControl {
+    let (row, ctrl) = build_numeric_row_compact(label_text, default_value);
+    let col = *idx % 2;
+    let grid_row = *idx / 2;
+    grid.attach(&row, col, grid_row, 1, 1);
+    *idx += 1;
     ctrl
+}
+
+fn build_numeric_row_compact(label_text: &str, default_value: &str) -> (GtkBox, LevelFilterControl) {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(5)
+        .hexpand(true)
+        .build();
+    row.add_css_class("poe2-affix-row");
+
+    let check = CheckButton::new();
+    check.set_active(false);
+
+    let label = Label::builder()
+        .label(label_text)
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .build();
+    label.add_css_class("poe2-affix-label");
+
+    let min_entry = Entry::builder()
+        .placeholder_text("min")
+        .text(default_value)
+        .width_chars(3)
+        .max_width_chars(5)
+        .build();
+    min_entry.add_css_class("poe2-bound-entry");
+    min_entry.add_css_class("poe2-bound-entry-compact");
+
+    let max_entry = Entry::builder()
+        .placeholder_text("max")
+        .width_chars(3)
+        .max_width_chars(5)
+        .build();
+    max_entry.add_css_class("poe2-bound-entry");
+    max_entry.add_css_class("poe2-bound-entry-compact");
+
+    row.append(&check);
+    row.append(&label);
+    row.append(&min_entry);
+    row.append(&max_entry);
+
+    (
+        row,
+        LevelFilterControl {
+            check,
+            min_entry,
+            max_entry,
+        },
+    )
 }
 
 fn build_numeric_row(label_text: &str, default_value: &str) -> (GtkBox, LevelFilterControl) {

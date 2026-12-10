@@ -351,6 +351,11 @@ progressbar.poe2-rate-red progress {{
     border-color: {yellow_bright};
 }}
 
+.poe2-bound-entry-compact {{
+    min-width: 44px;
+    padding: 2px 4px;
+}}
+
 .poe2-listing-row {{
     background-color: alpha({bg1}, 0.78);
     border: 1px solid alpha({bg2}, 0.90);
