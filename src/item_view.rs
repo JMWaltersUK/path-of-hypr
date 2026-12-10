@@ -6,7 +6,8 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, Grid, Image, Label, Orientation,
-    PolicyType, ScrolledWindow, Separator, SizeGroup, SizeGroupMode, ToggleButton, gdk, glib,
+    PolicyType, ScrolledWindow, Separator, SizeGroup, SizeGroupMode, Stack, StackTransitionType,
+    ToggleButton, gdk, glib,
 };
 use tracing::warn;
 
@@ -174,6 +175,7 @@ pub struct ItemView {
     affix_rows: Rc<RefCell<Vec<AffixRowControl>>>,
     current_item: Rc<RefCell<Option<ParsedItem>>>,
     status_label: Label,
+    results_stack: Stack,
     results_box: GtkBox,
     results_scroll: ScrolledWindow,
     open_web_btn: Button,
@@ -295,11 +297,21 @@ impl ItemView {
         column_size_group.add_widget(&right_col);
 
         let status_label = Label::builder()
-            .label("Ready.")
             .xalign(0.0)
             .wrap(true)
+            .visible(false)
             .build();
         status_label.add_css_class("poe2-overlay-hint");
+
+        let placeholder_label = Label::builder()
+            .label("Search to populate results")
+            .halign(Align::Center)
+            .valign(Align::Center)
+            .hexpand(true)
+            .vexpand(true)
+            .wrap(true)
+            .build();
+        placeholder_label.add_css_class("poe2-results-placeholder");
 
         let results_box = GtkBox::builder()
             .orientation(Orientation::Vertical)
@@ -313,13 +325,22 @@ impl ItemView {
             .child(&results_box)
             .build();
 
+        let results_stack = Stack::builder()
+            .transition_type(StackTransitionType::None)
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        results_stack.add_named(&placeholder_label, Some("placeholder"));
+        results_stack.add_named(&results_scroll, Some("list"));
+        results_stack.set_visible_child_name("placeholder");
+
         let open_web_btn = Button::with_label("Open in website");
         open_web_btn.add_css_class("poe2-btn-secondary");
         open_web_btn.set_hexpand(true);
         open_web_btn.set_sensitive(false);
 
         right_col.append(&status_label);
-        right_col.append(&results_scroll);
+        right_col.append(&results_stack);
         right_col.append(&open_web_btn);
 
         let divider = Separator::new(Orientation::Vertical);
@@ -383,6 +404,7 @@ impl ItemView {
             affix_rows,
             current_item,
             status_label,
+            results_stack,
             results_box,
             results_scroll,
             open_web_btn,
@@ -667,7 +689,8 @@ impl ItemView {
 
         *self.affix_rows.borrow_mut() = rows;
         *self.current_item.borrow_mut() = Some(item);
-        self.set_status("Ready. Toggle affixes and click Search.", false);
+        self.status_label.set_visible(false);
+        self.results_stack.set_visible_child_name("placeholder");
     }
 
     pub fn set_icon_bytes(&self, bytes: &[u8]) {
@@ -724,6 +747,7 @@ impl ItemView {
             self.status_label.add_css_class("poe2-overlay-hint");
         }
         self.status_label.set_text(message);
+        self.status_label.set_visible(true);
     }
 
     pub fn show_results(
@@ -732,6 +756,7 @@ impl ItemView {
         currency_icons: &HashMap<String, Vec<u8>>,
     ) {
         self.clear_results();
+        self.results_stack.set_visible_child_name("list");
         self.results_scroll.vadjustment().set_value(0.0);
 
         if !result.query_id.is_empty() && !result.league.is_empty() {
@@ -859,6 +884,7 @@ impl ItemView {
         currency_icons: &HashMap<String, Vec<u8>>,
     ) {
         self.clear_results();
+        self.results_stack.set_visible_child_name("list");
         self.results_scroll.vadjustment().set_value(0.0);
 
         if !result.query_id.is_empty() && !result.league.is_empty() {

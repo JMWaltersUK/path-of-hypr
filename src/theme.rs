@@ -386,6 +386,12 @@ progressbar.poe2-rate-red progress {{
     font-size: 12px;
     font-weight: 600;
 }}
+
+.poe2-results-placeholder {{
+    color: {fg4};
+    font-size: 16px;
+    font-weight: 600;
+}}
 "#,
             bg0_hard = self.bg0_hard,
             bg0 = self.bg0,
