@@ -526,8 +526,16 @@ fn default_slot_for_kind(kind: AffixKind) -> AffixSlot {
     }
 }
 
+fn header_descriptor(header: &str) -> &str {
+    let trimmed = header.trim().trim_start_matches('{').trim_end_matches('}');
+    let end = trimmed
+        .find(['"', '(', '\u{2014}'])
+        .unwrap_or(trimmed.len());
+    trimmed[..end].trim()
+}
+
 fn parse_header_slot(header: &str, kind: AffixKind) -> AffixSlot {
-    let lower = header.to_ascii_lowercase();
+    let lower = header_descriptor(header).to_ascii_lowercase();
     if lower.contains("implicit") {
         AffixSlot::Implicit
     } else if lower.contains("prefix") {
@@ -544,7 +552,7 @@ fn parse_header_slot(header: &str, kind: AffixKind) -> AffixSlot {
 }
 
 fn parse_header_kind(header: &str) -> AffixKind {
-    let lower = header.to_ascii_lowercase();
+    let lower = header_descriptor(header).to_ascii_lowercase();
     if lower.contains("implicit") {
         AffixKind::Implicit
     } else if lower.contains("enchant") {
@@ -1024,5 +1032,28 @@ Item Level: 79
         let parsed_inline = parse_poe2_item(inline);
         assert_eq!(parsed_inline.name.as_deref(), Some("Sire of Shards"));
         assert_eq!(parsed_inline.base_type, "Chiming Staff");
+    }
+
+    #[test]
+    fn header_kind_ignores_keywords_inside_quoted_mod_names() {
+        let jewel = "\
+Item Class: Jewels
+Rarity: Rare
+Pandemonium Hope
+Sapphire
+--------
+Item Level: 67
+--------
+{ Suffix Modifier \"of Enchanting\" (Tier: 1) - Caster, Speed }
+4(4-5)% increased Cast Speed
+{ Desecrated Prefix Modifier \"Amanamu's\" (Tier: 1) - Damage }
+85(74-89)% increased Elemental Damage
+";
+        let parsed = parse_poe2_item(jewel);
+        assert_eq!(parsed.affixes.len(), 2);
+        assert_eq!(parsed.affixes[0].kind, AffixKind::Explicit);
+        assert_eq!(parsed.affixes[0].slot, AffixSlot::Suffix);
+        assert_eq!(parsed.affixes[1].kind, AffixKind::Desecrated);
+        assert_eq!(parsed.affixes[1].slot, AffixSlot::Prefix);
     }
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{TradeConfig, TradeStatus};
 use crate::parser::{AffixKind, ItemRarity, ParsedItem};
@@ -562,6 +562,11 @@ impl TradeClient {
         let search_url = format!(
             "{TRADE2_BASE_URL}/search/poe2/{}",
             encode_url_segment(league_trimmed)
+        );
+        info!(
+            league = %league_trimmed,
+            query = %payload["query"],
+            "submitting PoE 2 trade search"
         );
 
         let mut search_resp = self
