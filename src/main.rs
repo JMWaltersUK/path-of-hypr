@@ -37,7 +37,6 @@ use crate::ipc::{
     event_socket_path_from_env, format_hyprland_bind, is_workspace_change_event,
     update_hyprland_lua_bind,
 };
-use crate::item_view::default_quote_currency;
 use crate::overlay::PriceOverlay;
 use crate::parser::{ItemRarity, ParsedItem, parse_poe2_item};
 use crate::rate_limit::RateLimiter;
@@ -525,7 +524,12 @@ fn spawn_item_icon_fetch(state: &DaemonState, item: ParsedItem, icon_key: String
     }
 }
 
-fn start_exchange_search(want_id: String, have_id: String, stack_size: u32) {
+fn start_currency_lookup(
+    want_id: String,
+    display_name: String,
+    stack_size: u32,
+    force_refresh: bool,
+) {
     let context = UI_STATE.with(|cell| {
         let slot = cell.borrow();
         let state = slot.as_ref()?;
@@ -539,7 +543,7 @@ fn start_exchange_search(want_id: String, have_id: String, stack_size: u32) {
         let cfg = state.config.read().ok()?.clone();
         state
             .overlay
-            .set_search_status("Fetching live exchange rates...", false);
+            .set_search_status("Fetching poe.ninja market prices...", false);
         Some((
             cfg,
             Arc::clone(&state.trade_client),
@@ -554,24 +558,23 @@ fn start_exchange_search(want_id: String, have_id: String, stack_size: u32) {
     };
 
     if let Err(err) = thread::Builder::new()
-        .name("poe2-exchange".to_string())
+        .name("poe2-ninja".to_string())
         .spawn(move || {
             let _guard = InFlightGuard(in_flight);
-            let res = client.exchange_search(
+            let res = client.lookup_ninja_currency(
                 &cfg.trade.league,
                 &want_id,
-                &have_id,
-                cfg.trade.status,
-                cfg.trade.max_listings,
+                &display_name,
+                force_refresh,
             );
             let snapshot = limiter.snapshot();
 
             match res {
-                Ok(result) => {
+                Ok(Some(result)) => {
                     let needed_currencies: HashSet<String> = result
-                        .offers
+                        .quotes
                         .iter()
-                        .map(|o| o.pay_currency.to_ascii_lowercase())
+                        .map(|q| q.currency_id.to_ascii_lowercase())
                         .collect();
                     let mut currency_icon_bytes = HashMap::new();
                     if let Ok(url_map) = currency_icon_urls.read() {
@@ -587,7 +590,7 @@ fn start_exchange_search(want_id: String, have_id: String, stack_size: u32) {
                     glib::MainContext::default().invoke(move || {
                         UI_STATE.with(|cell| {
                             if let Some(state) = cell.borrow().as_ref() {
-                                state.overlay.show_exchange_results(
+                                state.overlay.show_ninja_currency_results(
                                     &result,
                                     stack_size,
                                     &currency_icon_bytes,
@@ -597,8 +600,21 @@ fn start_exchange_search(want_id: String, have_id: String, stack_size: u32) {
                         });
                     });
                 }
+                Ok(None) => {
+                    let msg = format!(
+                        "No poe.ninja price data found for {display_name} in {}.",
+                        cfg.trade.league
+                    );
+                    glib::MainContext::default().invoke(move || {
+                        UI_STATE.with(|cell| {
+                            if let Some(state) = cell.borrow().as_ref() {
+                                state.overlay.set_search_status(&msg, false);
+                            }
+                        });
+                    });
+                }
                 Err(err) => {
-                    warn!(error = %err, "bulk exchange search failed");
+                    warn!(error = %err, "poe.ninja currency lookup failed");
                     let msg = err.to_string();
                     glib::MainContext::default().invoke(move || {
                         UI_STATE.with(|cell| {
@@ -612,7 +628,7 @@ fn start_exchange_search(want_id: String, have_id: String, stack_size: u32) {
             }
         })
     {
-        warn!(error = %err, "failed to spawn bulk exchange thread");
+        warn!(error = %err, "failed to spawn poe.ninja lookup thread");
     }
 }
 
@@ -862,9 +878,11 @@ fn ensure_daemon_initialized(app: &Application, initial_config: &Config) {
             },
         );
 
-        let on_exchange_search = Rc::new(|want_id: String, have_id: String, stack_size: u32| {
-            start_exchange_search(want_id, have_id, stack_size);
-        });
+        let on_currency_lookup = Rc::new(
+            |want_id: String, display_name: String, stack_size: u32, force_refresh: bool| {
+                start_currency_lookup(want_id, display_name, stack_size, force_refresh);
+            },
+        );
 
         let overlay = PriceOverlay::new(
             app,
@@ -873,7 +891,7 @@ fn ensure_daemon_initialized(app: &Application, initial_config: &Config) {
             load_current_config,
             on_save_settings,
             on_search,
-            on_exchange_search,
+            on_currency_lookup,
         );
         let toast = ToastOverlay::new(app, initial_config);
         let hold_guard = app.hold();
@@ -1049,7 +1067,7 @@ fn run_trigger_worker(config: Config, in_flight: Arc<AtomicBool>) {
 
                     if let Some(want_id) = exchange_id {
                         let stack_size = item.stack_size.unwrap_or(1).max(1);
-                        let default_have = default_quote_currency(&want_id).to_string();
+                        let display_name = item.display_title();
                         state.overlay.show_currency_item(
                             item.clone(),
                             want_id.clone(),
@@ -1062,9 +1080,8 @@ fn run_trigger_worker(config: Config, in_flight: Arc<AtomicBool>) {
                         } else {
                             spawn_item_icon_fetch(state, item, icon_key);
                         }
-                        // Drop borrow before starting the auto exchange search.
                         glib::idle_add_local_once(move || {
-                            start_exchange_search(want_id, default_have, stack_size);
+                            start_currency_lookup(want_id, display_name, stack_size, false);
                         });
                     } else {
                         state

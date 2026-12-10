@@ -12,11 +12,26 @@ use tracing::{debug, warn};
 
 use crate::config::{TradeConfig, TradeStatus};
 use crate::parser::{AffixKind, ItemRarity, ParsedItem};
-use crate::rate_limit::{POLICY_EXCHANGE, POLICY_FETCH, POLICY_SEARCH, RateLimiter};
+use crate::rate_limit::{POLICY_FETCH, POLICY_SEARCH, RateLimiter};
 
 const TRADE2_BASE_URL: &str = "https://www.pathofexile.com/api/trade2";
 const TRADE2_WEB_BASE_URL: &str = "https://www.pathofexile.com/trade2/search/poe2";
-const TRADE2_EXCHANGE_WEB_BASE_URL: &str = "https://www.pathofexile.com/trade2/exchange/poe2";
+const POE_NINJA_EXCHANGE_URL: &str =
+    "https://poe.ninja/poe2/api/economy/exchange/current/overview";
+const POE_NINJA_WEB_BASE_URL: &str = "https://poe.ninja/poe2/economy";
+const POE_NINJA_CACHE_TTL_SECS: u64 = 15 * 60;
+const POE_NINJA_EXTRA_TYPES: [&str; 10] = [
+    "Fragments",
+    "Runes",
+    "SoulCores",
+    "Essences",
+    "Ritual",
+    "Expedition",
+    "Delirium",
+    "Breach",
+    "Abyss",
+    "Idols",
+];
 const POECDN_ORIGIN: &str = "https://web.poecdn.com";
 const METADATA_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 const METADATA_CACHE_FILE: &str = "trade2_metadata.json";
@@ -384,25 +399,109 @@ pub struct TradeSearchResult {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ExchangeOffer {
-    pub unit_price: f64,
-    pub pay_amount: f64,
-    pub pay_currency: String,
-    pub receive_amount: f64,
-    pub receive_currency: String,
-    pub stock: u32,
-    pub seller: String,
+pub struct CurrencyQuote {
+    pub currency_id: String,
+    pub currency_name: String,
+    pub unit_value: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ExchangeSearchResult {
-    pub total: u64,
-    pub query_id: String,
+pub struct NinjaCurrencyResult {
     pub league: String,
-    pub want_id: String,
-    pub have_id: String,
-    pub median_unit_price: Option<f64>,
-    pub offers: Vec<ExchangeOffer>,
+    pub item_id: String,
+    pub item_name: String,
+    pub quotes: Vec<CurrencyQuote>,
+    pub volume_primary: Option<f64>,
+    pub primary_currency: String,
+    pub change_7d_pct: Option<f64>,
+    pub web_url: String,
+}
+
+#[derive(Debug, Clone)]
+struct NinjaItemRecord {
+    id: String,
+    name: String,
+    details_id: String,
+    overview_type: String,
+    primary_value: f64,
+    volume_primary: Option<f64>,
+    change_7d_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct NinjaLeagueCache {
+    fetched_at_unix_secs: u64,
+    loaded_extra_types: bool,
+    primary_currency: String,
+    rates: HashMap<String, f64>,
+    by_id: HashMap<String, NinjaItemRecord>,
+    by_name: HashMap<String, String>,
+}
+
+impl NinjaLeagueCache {
+    fn is_fresh(&self) -> bool {
+        unix_now_secs().saturating_sub(self.fetched_at_unix_secs) < POE_NINJA_CACHE_TTL_SECS
+    }
+
+    fn resolve_record(&self, want_id: &str, display_name: &str) -> Option<&NinjaItemRecord> {
+        let id_key = want_id.trim().to_ascii_lowercase();
+        if let Some(rec) = self.by_id.get(&id_key) {
+            return Some(rec);
+        }
+        let name_key = display_name.trim().to_ascii_lowercase();
+        if let Some(mapped_id) = self.by_name.get(&name_key)
+            && let Some(rec) = self.by_id.get(mapped_id)
+        {
+            return Some(rec);
+        }
+        None
+    }
+
+    fn build_result(&self, league: &str, rec: &NinjaItemRecord) -> NinjaCurrencyResult {
+        let mut quotes = Vec::new();
+        let primary = self.primary_currency.to_ascii_lowercase();
+
+        // Always include Divine, Exalted, and Chaos quotes when available, skipping self-quotes
+        // unless there are no other quotes.
+        let targets: [(&str, &str); 3] = [
+            ("divine", "Divine Orb"),
+            ("exalted", "Exalted Orb"),
+            ("chaos", "Chaos Orb"),
+        ];
+
+        for (cid, cname) in targets {
+            if rec.id.eq_ignore_ascii_case(cid) {
+                continue;
+            }
+            let unit_value = if cid == primary {
+                Some(rec.primary_value)
+            } else {
+                self.rates
+                    .get(cid)
+                    .map(|rate| rec.primary_value * rate)
+            };
+            if let Some(val) = unit_value
+                && val > 0.0
+            {
+                quotes.push(CurrencyQuote {
+                    currency_id: cid.to_string(),
+                    currency_name: cname.to_string(),
+                    unit_value: val,
+                });
+            }
+        }
+
+        NinjaCurrencyResult {
+            league: league.to_string(),
+            item_id: rec.id.clone(),
+            item_name: rec.name.clone(),
+            quotes,
+            volume_primary: rec.volume_primary,
+            primary_currency: self.primary_currency.clone(),
+            change_7d_pct: rec.change_7d_pct,
+            web_url: poe_ninja_item_url(league, &rec.overview_type, &rec.details_id),
+        }
+    }
 }
 
 pub fn resolve_exchange_id(
@@ -441,6 +540,7 @@ pub struct TradeClient {
     agent: ureq::Agent,
     limiter: Arc<RateLimiter>,
     icon_cache: Mutex<HashMap<String, Vec<u8>>>,
+    ninja_cache: Mutex<HashMap<String, NinjaLeagueCache>>,
 }
 
 impl TradeClient {
@@ -456,6 +556,7 @@ impl TradeClient {
             agent,
             limiter,
             icon_cache: Mutex::new(HashMap::new()),
+            ninja_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -592,104 +693,157 @@ impl TradeClient {
         })
     }
 
-    pub fn exchange_search(
+    pub fn lookup_ninja_currency(
         &self,
         league: &str,
         want_id: &str,
-        have_id: &str,
-        status: TradeStatus,
-        max_listings: usize,
-    ) -> Result<ExchangeSearchResult, TradeError> {
+        display_name: &str,
+        force_refresh: bool,
+    ) -> Result<Option<NinjaCurrencyResult>, TradeError> {
         let league_trimmed = league.trim();
         if league_trimmed.is_empty() {
             return Err(TradeError::MissingLeague);
         }
+        let league_key = league_trimmed.to_ascii_lowercase();
 
-        self.acquire_slot(POLICY_EXCHANGE)?;
+        // 1. Check fresh in-memory cache first.
+        if !force_refresh
+            && let Ok(guard) = self.ninja_cache.lock()
+            && let Some(cache) = guard.get(&league_key)
+            && cache.is_fresh()
+            && let Some(rec) = cache.resolve_record(want_id, display_name)
+        {
+            return Ok(Some(cache.build_result(league_trimmed, rec)));
+        }
 
-        let payload = json!({
-            "query": {
-                "status": { "option": status.api_option() },
-                "have": [have_id],
-                "want": [want_id],
-            },
-            "sort": { "have": "asc" },
-            "engine": "new"
-        });
+        // 2. Ensure base "Currency" overview is loaded (or refreshed).
+        let mut working_cache = {
+            let guard = self
+                .ninja_cache
+                .lock()
+                .map_err(|_| TradeError::Http("ninja cache lock poisoned".to_string()))?;
+            if !force_refresh
+                && let Some(existing) = guard.get(&league_key)
+                && existing.is_fresh()
+            {
+                existing.clone()
+            } else {
+                drop(guard);
+                let mut fresh = NinjaLeagueCache {
+                    fetched_at_unix_secs: unix_now_secs(),
+                    loaded_extra_types: false,
+                    primary_currency: "divine".to_string(),
+                    rates: HashMap::new(),
+                    by_id: HashMap::new(),
+                    by_name: HashMap::new(),
+                };
+                self.fetch_ninja_overview_into(league_trimmed, "Currency", &mut fresh)?;
+                fresh
+            }
+        };
+
+        // 3. If not found in "Currency" (e.g. Rune, Essence, Soul Core, Omen, Fragment), load extra categories once.
+        if working_cache.resolve_record(want_id, display_name).is_none()
+            && !working_cache.loaded_extra_types
+        {
+            for overview_type in POE_NINJA_EXTRA_TYPES {
+                if let Err(err) =
+                    self.fetch_ninja_overview_into(league_trimmed, overview_type, &mut working_cache)
+                {
+                    debug!(error = %err, overview_type, "skipped poe.ninja overview category");
+                }
+            }
+            working_cache.loaded_extra_types = true;
+        }
+
+        let result = working_cache
+            .resolve_record(want_id, display_name)
+            .map(|rec| working_cache.build_result(league_trimmed, rec));
+
+        if let Ok(mut guard) = self.ninja_cache.lock() {
+            guard.insert(league_key, working_cache);
+        }
+
+        Ok(result)
+    }
+
+    fn fetch_ninja_overview_into(
+        &self,
+        league: &str,
+        overview_type: &str,
+        cache: &mut NinjaLeagueCache,
+    ) -> Result<(), TradeError> {
         let url = format!(
-            "{TRADE2_BASE_URL}/exchange/poe2/{}",
-            encode_url_segment(league_trimmed)
+            "{POE_NINJA_EXCHANGE_URL}?league={}&type={}",
+            encode_url_segment(league),
+            encode_url_segment(overview_type)
         );
-        debug!(
-            league = %league_trimmed,
-            want = %want_id,
-            have = %have_id,
-            status = %status.api_option(),
-            "submitting bulk exchange search"
-        );
-
         let mut resp = self
             .agent
-            .post(&url)
-            .send_json(&payload)
+            .get(&url)
+            .call()
             .map_err(|err| TradeError::Http(err.to_string()))?;
-        self.sync_rate_headers(&resp, POLICY_EXCHANGE);
 
-        let resp_status = resp.status().as_u16();
-        if resp_status == 429 {
-            return Err(TradeError::RateLimited {
-                wait_secs: parse_retry_after(&resp).unwrap_or(10),
-            });
-        }
-        if resp_status != 200 {
+        let status = resp.status().as_u16();
+        if status != 200 {
             return Err(TradeError::ApiStatus {
-                status: resp_status,
+                status,
                 message: read_error_body(&mut resp),
             });
         }
 
-        let body: ExchangeResponse = resp
+        let body: NinjaOverviewResponse = resp
             .body_mut()
             .read_json()
             .map_err(|err| TradeError::Json(err.to_string()))?;
 
-        let mut offers = Vec::new();
-        for entry in body.result.into_values() {
-            let seller = entry.listing.account.name;
-            for offer in entry.listing.offers {
-                if offer.item.amount <= 0.0 {
-                    continue;
-                }
-                let unit_price = offer.exchange.amount / offer.item.amount;
-                offers.push(ExchangeOffer {
-                    unit_price,
-                    pay_amount: offer.exchange.amount,
-                    pay_currency: offer.exchange.currency,
-                    receive_amount: offer.item.amount,
-                    receive_currency: offer.item.currency,
-                    stock: offer.item.stock,
-                    seller: seller.clone(),
-                });
+        if !body.core.primary.is_empty() {
+            cache.primary_currency = body.core.primary.to_ascii_lowercase();
+        }
+        for (currency, rate) in body.core.rates {
+            if rate > 0.0 {
+                cache.rates.insert(currency.to_ascii_lowercase(), rate);
             }
         }
 
-        offers.sort_by(|a, b| a.unit_price.total_cmp(&b.unit_price));
-        let limit = max_listings.clamp(1, 20);
-        offers.truncate(limit);
+        let mut item_meta: HashMap<String, (String, String)> = HashMap::new();
+        for item in body.core.items.into_iter().chain(body.items.into_iter()) {
+            let id_lower = item.id.to_ascii_lowercase();
+            let details = if item.details_id.is_empty() {
+                id_lower.clone()
+            } else {
+                item.details_id
+            };
+            item_meta.entry(id_lower).or_insert((item.name, details));
+        }
 
-        let median_unit_price = compute_median(
-            &offers.iter().map(|o| o.unit_price).collect::<Vec<_>>(),
-        );
+        for line in body.lines {
+            let id_lower = line.id.to_ascii_lowercase();
+            let (name, details_id) = item_meta
+                .get(&id_lower)
+                .cloned()
+                .unwrap_or_else(|| (line.id.clone(), id_lower.clone()));
 
-        Ok(ExchangeSearchResult {
-            total: body.total,
-            query_id: body.id,
-            league: league_trimmed.to_string(),
-            want_id: want_id.to_string(),
-            have_id: have_id.to_string(),
-            median_unit_price,
-            offers,
-        })
+            let name_key = name.trim().to_ascii_lowercase();
+            if !name_key.is_empty() {
+                cache.by_name.entry(name_key).or_insert_with(|| id_lower.clone());
+            }
+
+            cache.by_id.insert(
+                id_lower.clone(),
+                NinjaItemRecord {
+                    id: id_lower,
+                    name,
+                    details_id,
+                    overview_type: overview_type.to_string(),
+                    primary_value: line.primary_value,
+                    volume_primary: line.volume_primary_value,
+                    change_7d_pct: line.sparkline.and_then(|s| s.total_change),
+                },
+            );
+        }
+
+        Ok(())
     }
 
     pub fn search_and_fetch(
@@ -1029,24 +1183,15 @@ pub fn trade_website_url(league: &str, query_id: &str) -> String {
     )
 }
 
-pub fn exchange_website_url(league: &str, query_id: &str) -> String {
+pub fn poe_ninja_item_url(league: &str, overview_type: &str, details_id: &str) -> String {
+    let league_slug = static_icon_slug(league);
+    let type_slug = overview_type.trim().to_ascii_lowercase();
     format!(
-        "{TRADE2_EXCHANGE_WEB_BASE_URL}/{}/{}",
-        encode_url_segment(league.trim()),
-        encode_url_segment(query_id.trim())
+        "{POE_NINJA_WEB_BASE_URL}/{}/{}/{}",
+        encode_url_segment(&league_slug),
+        encode_url_segment(&type_slug),
+        encode_url_segment(details_id.trim())
     )
-}
-
-fn compute_median(sorted_values: &[f64]) -> Option<f64> {
-    if sorted_values.is_empty() {
-        return None;
-    }
-    let mid = sorted_values.len() / 2;
-    if sorted_values.len() % 2 == 1 {
-        Some(sorted_values[mid])
-    } else {
-        Some((sorted_values[mid - 1] + sorted_values[mid]) * 0.5)
-    }
 }
 
 pub fn encode_url_segment(segment: &str) -> String {
@@ -1389,45 +1534,52 @@ struct StaticEntry {
 }
 
 #[derive(Deserialize)]
-struct ExchangeResponse {
+struct NinjaOverviewResponse {
+    #[serde(default)]
+    core: NinjaCore,
+    #[serde(default)]
+    lines: Vec<NinjaLine>,
+    #[serde(default)]
+    items: Vec<NinjaItemMeta>,
+}
+
+#[derive(Default, Deserialize)]
+struct NinjaCore {
+    #[serde(default)]
+    primary: String,
+    #[serde(default)]
+    rates: HashMap<String, f64>,
+    #[serde(default)]
+    items: Vec<NinjaItemMeta>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NinjaItemMeta {
     id: String,
     #[serde(default)]
-    total: u64,
+    name: String,
     #[serde(default)]
-    result: HashMap<String, ExchangeEntry>,
+    details_id: String,
 }
 
 #[derive(Deserialize)]
-struct ExchangeEntry {
-    listing: ExchangeListing,
-}
-
-#[derive(Deserialize)]
-struct ExchangeListing {
+#[serde(rename_all = "camelCase")]
+struct NinjaLine {
+    id: String,
     #[serde(default)]
-    account: FetchAccount,
+    primary_value: f64,
     #[serde(default)]
-    offers: Vec<ExchangeOfferRaw>,
-}
-
-#[derive(Deserialize)]
-struct ExchangeOfferRaw {
-    exchange: ExchangeSide,
-    item: ExchangeItemSide,
-}
-
-#[derive(Deserialize)]
-struct ExchangeSide {
-    currency: String,
-    amount: f64,
-}
-
-#[derive(Deserialize)]
-struct ExchangeItemSide {
-    currency: String,
-    amount: f64,
+    volume_primary_value: Option<f64>,
     #[serde(default)]
-    stock: u32,
+    sparkline: Option<NinjaSparkline>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NinjaSparkline {
+    #[serde(default)]
+    total_change: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1861,11 +2013,9 @@ mod tests {
             Some("divine")
         );
         assert_eq!(
-            exchange_website_url("Dawn of the Hunt", "AbCd1234"),
-            "https://www.pathofexile.com/trade2/exchange/poe2/Dawn%20of%20the%20Hunt/AbCd1234"
+            poe_ninja_item_url("Dawn of the Hunt", "Currency", "divine-orb"),
+            "https://poe.ninja/poe2/economy/dawn-of-the-hunt/currency/divine-orb"
         );
-        assert_eq!(compute_median(&[50.0, 55.0, 300.0]), Some(55.0));
-        assert_eq!(compute_median(&[50.0, 60.0]), Some(55.0));
     }
 
     #[test]

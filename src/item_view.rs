@@ -5,36 +5,21 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, Grid, Image, Label, Orientation,
-    PolicyType, ScrolledWindow, Separator, SizeGroup, SizeGroupMode, Stack, StackTransitionType,
-    ToggleButton, gdk, glib,
+    Align, Box as GtkBox, Button, CheckButton, Entry, Grid, Image, Label, Orientation, PolicyType,
+    ScrolledWindow, Separator, SizeGroup, SizeGroupMode, Stack, StackTransitionType, gdk, glib,
 };
 use tracing::warn;
 
 use crate::parser::{AffixKind, AffixSlot, ItemRarity, ParsedAffix, ParsedItem};
 use crate::trade::{
-    AffixFilter, BaseSearchFilters, ExchangeSearchResult, FloatBounds, NumericBounds,
-    TradeSearchResult, exchange_website_url, trade_website_url,
+    AffixFilter, BaseSearchFilters, FloatBounds, NinjaCurrencyResult, NumericBounds,
+    TradeSearchResult, trade_website_url,
 };
 
 const ITEM_ICON_MIN_HEIGHT: i32 = 96;
 const ITEM_ICON_MIN_WIDTH: i32 = 72;
 const ITEM_ICON_MAX_WIDTH: i32 = 200;
 const CURRENCY_ICON_PIXEL_SIZE: i32 = 22;
-
-const QUOTE_CURRENCIES: [(&str, &str); 3] = [
-    ("exalted", "Exalted Orb"),
-    ("divine", "Divine Orb"),
-    ("chaos", "Chaos Orb"),
-];
-
-pub fn default_quote_currency(want_id: &str) -> &'static str {
-    if want_id.eq_ignore_ascii_case("exalted") {
-        "divine"
-    } else {
-        "exalted"
-    }
-}
 
 struct AffixRowControl {
     kind: AffixKind,
@@ -158,8 +143,8 @@ impl BasePropertyControls {
 
 struct CurrencyState {
     want_id: String,
+    display_name: String,
     stack_size: u32,
-    quote_dropdown: DropDown,
 }
 
 pub struct ItemView {
@@ -171,7 +156,6 @@ pub struct ItemView {
     base_props_box: GtkBox,
     base_controls: Rc<RefCell<BasePropertyControls>>,
     currency_state: Rc<RefCell<Option<CurrencyState>>>,
-    on_exchange_search: Rc<dyn Fn(String, String, u32)>,
     affixes_box: GtkBox,
     affix_rows: Rc<RefCell<Vec<AffixRowControl>>>,
     current_item: Rc<RefCell<Option<ParsedItem>>>,
@@ -186,7 +170,7 @@ pub struct ItemView {
 impl ItemView {
     pub fn new(
         on_search: Rc<dyn Fn(ParsedItem, Vec<AffixFilter>, BaseSearchFilters)>,
-        on_exchange_search: Rc<dyn Fn(String, String, u32)>,
+        on_currency_lookup: Rc<dyn Fn(String, String, u32, bool)>,
     ) -> Self {
         // Two equal 50/50 columns separated by a crisp 1px vertical divider.
         let root = GtkBox::builder()
@@ -372,15 +356,14 @@ impl ItemView {
         let rows_for_search = Rc::clone(&affix_rows);
         let base_for_search = Rc::clone(&base_controls);
         let currency_for_search = Rc::clone(&currency_state);
-        let exchange_cb = Rc::clone(&on_exchange_search);
         search_btn.connect_clicked(move |_| {
             if let Some(curr) = currency_for_search.borrow().as_ref() {
-                let idx = curr.quote_dropdown.selected() as usize;
-                let have_id = QUOTE_CURRENCIES
-                    .get(idx)
-                    .map(|(id, _)| (*id).to_string())
-                    .unwrap_or_else(|| "exalted".to_string());
-                exchange_cb(curr.want_id.clone(), have_id, curr.stack_size);
+                on_currency_lookup(
+                    curr.want_id.clone(),
+                    curr.display_name.clone(),
+                    curr.stack_size,
+                    true,
+                );
                 return;
             }
             let Some(item) = item_for_search.borrow().clone() else {
@@ -400,7 +383,6 @@ impl ItemView {
             base_props_box,
             base_controls,
             currency_state,
-            on_exchange_search,
             affixes_box,
             affix_rows,
             current_item,
@@ -415,21 +397,6 @@ impl ItemView {
 
     pub fn widget(&self) -> &GtkBox {
         &self.root
-    }
-
-    pub fn has_open_dropdown(&self) -> bool {
-        if let Some(curr) = self.currency_state.borrow().as_ref() {
-            let mut child = curr.quote_dropdown.first_child();
-            while let Some(widget) = child {
-                if let Ok(toggle) = widget.clone().downcast::<ToggleButton>()
-                    && toggle.is_active()
-                {
-                    return true;
-                }
-                child = widget.next_sibling();
-            }
-        }
-        false
     }
 
     pub fn load_currency_item(&self, item: ParsedItem, want_id: String) {
@@ -448,9 +415,10 @@ impl ItemView {
             .name
             .as_deref()
             .filter(|n| !n.is_empty())
-            .unwrap_or(&item.base_type);
+            .unwrap_or(&item.base_type)
+            .to_string();
         let name_label = Label::builder()
-            .label(primary_name)
+            .label(&primary_name)
             .xalign(0.0)
             .wrap(true)
             .build();
@@ -467,48 +435,8 @@ impl ItemView {
             self.item_meta_box.append(&stack_label);
         }
 
-        let quote_row = GtkBox::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(8)
-            .margin_top(4)
-            .build();
-
-        let quote_label = Label::builder()
-            .label("Price in")
-            .xalign(0.0)
-            .valign(Align::Center)
-            .build();
-        quote_label.add_css_class("poe2-settings-label");
-
-        let labels: Vec<&str> = QUOTE_CURRENCIES.iter().map(|(_, label)| *label).collect();
-        let quote_dropdown = DropDown::from_strings(&labels);
-        quote_dropdown.set_hexpand(true);
-        quote_dropdown.add_css_class("poe2-settings-dropdown");
-
-        let default_have = default_quote_currency(&want_id);
-        let default_idx = QUOTE_CURRENCIES
-            .iter()
-            .position(|(id, _)| *id == default_have)
-            .unwrap_or(0);
-        quote_dropdown.set_selected(default_idx as u32);
-
-        let want_for_signal = want_id.clone();
-        let exchange_cb = Rc::clone(&self.on_exchange_search);
-        quote_dropdown.connect_selected_notify(move |dd| {
-            let idx = dd.selected() as usize;
-            let have_id = QUOTE_CURRENCIES
-                .get(idx)
-                .map(|(id, _)| (*id).to_string())
-                .unwrap_or_else(|| "exalted".to_string());
-            exchange_cb(want_for_signal.clone(), have_id, stack_size);
-        });
-
-        quote_row.append(&quote_label);
-        quote_row.append(&quote_dropdown);
-        self.item_meta_box.append(&quote_row);
-
         let hint = Label::builder()
-            .label("Bulk Currency Exchange mode. Select quote currency to refresh.")
+            .label("Live poe.ninja Currency Exchange rates (cached 15m). Click Search to refresh.")
             .xalign(0.0)
             .wrap(true)
             .margin_top(6)
@@ -518,12 +446,12 @@ impl ItemView {
 
         *self.currency_state.borrow_mut() = Some(CurrencyState {
             want_id,
+            display_name: primary_name,
             stack_size,
-            quote_dropdown,
         });
         *self.current_item.borrow_mut() = Some(item);
         self.sync_icon_frame_size(None);
-        self.set_status("Fetching live exchange rates...", false);
+        self.set_status("Fetching poe.ninja market prices...", false);
     }
 
     pub fn load_item(&self, item: ParsedItem) {
@@ -893,9 +821,9 @@ impl ItemView {
         }
     }
 
-    pub fn show_exchange_results(
+    pub fn show_ninja_currency_results(
         &self,
-        result: &ExchangeSearchResult,
+        result: &NinjaCurrencyResult,
         stack_size: u32,
         currency_icons: &HashMap<String, Vec<u8>>,
     ) {
@@ -903,43 +831,31 @@ impl ItemView {
         self.results_stack.set_visible_child_name("list");
         self.results_scroll.vadjustment().set_value(0.0);
 
-        if !result.query_id.is_empty() && !result.league.is_empty() {
-            let url = exchange_website_url(&result.league, &result.query_id);
-            *self.last_web_url.borrow_mut() = Some(url);
+        if !result.web_url.is_empty() {
+            *self.last_web_url.borrow_mut() = Some(result.web_url.clone());
             self.open_web_btn.set_sensitive(true);
         } else {
             *self.last_web_url.borrow_mut() = None;
             self.open_web_btn.set_sensitive(false);
         }
 
-        let summary = if let Some(median) = result.median_unit_price {
-            if stack_size > 1 {
-                format!(
-                    "Median: ~{} {} / unit | Stack ({}): ~{} {} ({} offers)",
-                    format_number(median),
-                    result.have_id,
-                    stack_size,
-                    format_number(median * stack_size as f64),
-                    result.have_id,
-                    result.total
-                )
-            } else {
-                format!(
-                    "Median: ~{} {} / unit ({} offers in {})",
-                    format_number(median),
-                    result.have_id,
-                    result.total,
-                    result.league
-                )
-            }
-        } else {
-            format!("0 exchange offers in {}", result.league)
-        };
-        self.set_status(&summary, false);
+        let mut summary_parts = vec![format!("poe.ninja ({})", result.league)];
+        if let Some(change) = result.change_7d_pct {
+            let sign = if change >= 0.0 { "+" } else { "" };
+            summary_parts.push(format!("7d: {sign}{change:.1}%"));
+        }
+        if let Some(vol) = result.volume_primary {
+            summary_parts.push(format!(
+                "24h Vol: {} {}",
+                format_price_value(vol),
+                result.primary_currency
+            ));
+        }
+        self.set_status(&summary_parts.join(" | "), false);
 
-        if result.offers.is_empty() {
+        if result.quotes.is_empty() {
             let empty = Label::builder()
-                .label("No bulk exchange offers found for this currency pair.")
+                .label("No live poe.ninja market quotes available for this item.")
                 .xalign(0.0)
                 .wrap(true)
                 .build();
@@ -956,7 +872,7 @@ impl ItemView {
             }
         }
 
-        for offer in &result.offers {
+        for quote in &result.quotes {
             let row = GtkBox::builder()
                 .orientation(Orientation::Horizontal)
                 .spacing(10)
@@ -965,22 +881,22 @@ impl ItemView {
 
             let price_box = GtkBox::builder()
                 .orientation(Orientation::Horizontal)
-                .spacing(5)
+                .spacing(6)
                 .valign(Align::Center)
-                .width_request(92)
+                .width_request(110)
                 .build();
 
-            let currency_key = offer.pay_currency.to_ascii_lowercase();
+            let currency_key = quote.currency_id.to_ascii_lowercase();
             if let Some(texture) = decoded_icons.get(&currency_key) {
                 let currency_img = Image::builder()
                     .pixel_size(CURRENCY_ICON_PIXEL_SIZE)
-                    .tooltip_text(&offer.pay_currency)
+                    .tooltip_text(&quote.currency_name)
                     .valign(Align::Center)
                     .build();
                 currency_img.set_paintable(Some(texture));
 
                 let amount_label = Label::builder()
-                    .label(&format_number(offer.unit_price))
+                    .label(&format_price_value(quote.unit_value))
                     .xalign(0.0)
                     .build();
                 amount_label.add_css_class("poe2-listing-price");
@@ -991,8 +907,8 @@ impl ItemView {
                 let fallback_label = Label::builder()
                     .label(&format!(
                         "{} {}",
-                        format_number(offer.unit_price),
-                        offer.pay_currency
+                        format_price_value(quote.unit_value),
+                        quote.currency_id
                     ))
                     .xalign(0.0)
                     .build();
@@ -1002,32 +918,32 @@ impl ItemView {
 
             let info_col = GtkBox::builder()
                 .orientation(Orientation::Vertical)
-                .spacing(1)
+                .spacing(2)
                 .hexpand(true)
                 .build();
 
-            let ratio_label = Label::builder()
-                .label(&format!(
-                    "{} {} -> {} {}",
-                    format_number(offer.pay_amount),
-                    offer.pay_currency,
-                    format_number(offer.receive_amount),
-                    offer.receive_currency
-                ))
+            let unit_label = Label::builder()
+                .label(&format!("1 {} = {} {}", result.item_name, format_price_value(quote.unit_value), quote.currency_name))
                 .xalign(0.0)
                 .ellipsize(gtk4::pango::EllipsizeMode::End)
                 .build();
-            ratio_label.add_css_class("poe2-listing-name");
+            unit_label.add_css_class("poe2-listing-name");
+            info_col.append(&unit_label);
 
-            let meta_label = Label::builder()
-                .label(&format!("Stock: {} | @{}", offer.stock, offer.seller))
-                .xalign(0.0)
-                .ellipsize(gtk4::pango::EllipsizeMode::End)
-                .build();
-            meta_label.add_css_class("poe2-listing-meta");
-
-            info_col.append(&ratio_label);
-            info_col.append(&meta_label);
+            if stack_size > 1 {
+                let stack_total = quote.unit_value * stack_size as f64;
+                let stack_label = Label::builder()
+                    .label(&format!(
+                        "Stack ({stack_size}): {} {}",
+                        format_price_value(stack_total),
+                        quote.currency_name
+                    ))
+                    .xalign(0.0)
+                    .ellipsize(gtk4::pango::EllipsizeMode::End)
+                    .build();
+                stack_label.add_css_class("poe2-listing-meta");
+                info_col.append(&stack_label);
+            }
 
             row.append(&price_box);
             row.append(&info_col);
@@ -1269,6 +1185,18 @@ fn parse_opt_u32(raw: &str) -> Option<u32> {
         return None;
     }
     trimmed.parse::<u32>().ok()
+}
+
+fn format_price_value(value: f64) -> String {
+    if value >= 100.0 {
+        format!("{}", value.round() as i64)
+    } else if value >= 1.0 {
+        format_number(value)
+    } else if value >= 0.01 {
+        format!("{value:.3}")
+    } else {
+        format!("{value:.4}")
+    }
 }
 
 fn format_number(value: f64) -> String {
