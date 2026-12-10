@@ -1103,10 +1103,62 @@ fn parse_retry_after(response: &ureq::http::Response<ureq::Body>) -> Option<u64>
 }
 
 fn read_error_body(response: &mut ureq::http::Response<ureq::Body>) -> String {
-    response
+    let raw = response
         .body_mut()
         .read_to_string()
-        .unwrap_or_else(|_| "unknown error".to_string())
+        .unwrap_or_else(|_| "unknown error".to_string());
+    summarize_error_body(&raw)
+}
+
+fn summarize_error_body(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "empty error response".to_string();
+    }
+
+    // Parse structured GGG JSON errors like {"error": {"message": "..."}}.
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+    {
+        return clamp_single_line(msg, 180);
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") || lower.contains("</html>") {
+        if let Some(title) = extract_html_title(trimmed) {
+            return clamp_single_line(&title, 180);
+        }
+        return "upstream server returned an HTML error page (temporary outage)".to_string();
+    }
+
+    clamp_single_line(trimmed, 180)
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start_tag = lower.find("<title")?;
+    let after_open = html[start_tag..].find('>')? + start_tag + 1;
+    let end_tag = lower[after_open..].find("</title>")? + after_open;
+    let title = html[after_open..end_tag].trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_string())
+    }
+}
+
+fn clamp_single_line(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let truncated: String = collapsed.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{truncated}...")
+    }
 }
 
 pub fn normalize_stat_text(text: &str) -> String {
@@ -2030,5 +2082,20 @@ mod tests {
             serde_json::from_str(r#"{"indexed":"","account":{"name":"b"},"method":"psapi"}"#)
                 .expect("parse in-person listing");
         assert!(!in_person.is_instant_buyout());
+    }
+
+    #[test]
+    fn summarizes_html_and_json_api_errors_concisely() {
+        let html = "<!DOCTYPE html><html><head><title>Error 1001 | DNS resolution error</title></head><body>huge body</body></html>";
+        assert_eq!(
+            summarize_error_body(html),
+            "Error 1001 | DNS resolution error"
+        );
+
+        let json_err = r#"{"error":{"code":2,"message":"Invalid query"}}"#;
+        assert_eq!(summarize_error_body(json_err), "Invalid query");
+
+        let long_text = "x".repeat(300);
+        assert!(summarize_error_body(&long_text).len() <= 180);
     }
 }

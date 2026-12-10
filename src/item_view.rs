@@ -282,6 +282,8 @@ impl ItemView {
         let status_label = Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .lines(3)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
             .visible(false)
             .build();
         status_label.add_css_class("poe2-overlay-hint");
