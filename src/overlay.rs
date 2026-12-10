@@ -34,7 +34,6 @@ pub struct PriceOverlay {
     settings_btn: Button,
     rate_bar: ProgressBar,
     rate_bar_text: Label,
-    rate_label: Label,
     stack: Stack,
     item_view: Rc<ItemView>,
     settings_view: Rc<SettingsView>,
@@ -115,16 +114,11 @@ impl PriceOverlay {
         header.append(&settings_btn);
 
         // Rate-limit bar with 3 Gruvbox zones (<34% green, <67% yellow, <=100% red) and centered overlay text.
-        let rate_row = GtkBox::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(8)
-            .build();
-        rate_row.add_css_class("poe2-rate-row");
-
         let rate_overlay = Overlay::builder()
             .hexpand(true)
             .valign(Align::Center)
             .build();
+        rate_overlay.add_css_class("poe2-rate-row");
 
         let rate_bar = ProgressBar::builder()
             .hexpand(true)
@@ -135,23 +129,14 @@ impl PriceOverlay {
         rate_bar.add_css_class("poe2-rate-green");
 
         let rate_bar_text = Label::builder()
+            .label("Rate limit: 0%")
             .halign(Align::Center)
             .valign(Align::Center)
-            .visible(false)
             .build();
         rate_bar_text.add_css_class("poe2-rate-bar-text");
 
         rate_overlay.set_child(Some(&rate_bar));
         rate_overlay.add_overlay(&rate_bar_text);
-
-        let rate_label = Label::builder()
-            .label("Rate limit: 0%")
-            .halign(Align::End)
-            .build();
-        rate_label.add_css_class("poe2-rate-label");
-
-        rate_row.append(&rate_overlay);
-        rate_row.append(&rate_label);
 
         let separator = Separator::new(Orientation::Horizontal);
         separator.add_css_class("poe2-overlay-separator");
@@ -182,7 +167,7 @@ impl PriceOverlay {
         stack.set_visible_child_name(PAGE_ITEM);
 
         card.append(&header);
-        card.append(&rate_row);
+        card.append(&rate_overlay);
         card.append(&separator);
         card.append(&stack);
         deadzone_box.append(&card);
@@ -207,19 +192,13 @@ impl PriceOverlay {
         // Periodically refresh the rate-limit bar while visible so sliding-window decay and countdowns show live.
         let rate_bar_tick = rate_bar.clone();
         let rate_bar_text_tick = rate_bar_text.clone();
-        let rate_label_tick = rate_label.clone();
         let win_weak_tick = window.downgrade();
         let limiter_tick = Arc::clone(&limiter);
         glib::timeout_add_local(Duration::from_millis(500), move || {
             if let Some(win) = win_weak_tick.upgrade()
                 && win.is_visible()
             {
-                apply_rate_bar(
-                    &rate_bar_tick,
-                    &rate_bar_text_tick,
-                    &rate_label_tick,
-                    limiter_tick.snapshot(),
-                );
+                apply_rate_bar(&rate_bar_tick, &rate_bar_text_tick, limiter_tick.snapshot());
             }
             glib::ControlFlow::Continue
         });
@@ -337,7 +316,6 @@ impl PriceOverlay {
             settings_btn,
             rate_bar,
             rate_bar_text,
-            rate_label,
             stack,
             item_view,
             settings_view,
@@ -376,12 +354,7 @@ impl PriceOverlay {
         };
         *self.current_item_title.borrow_mut() = resolved_title.clone();
         self.item_view.load_currency_item(item, want_id);
-        apply_rate_bar(
-            &self.rate_bar,
-            &self.rate_bar_text,
-            &self.rate_label,
-            rate_snapshot,
-        );
+        apply_rate_bar(&self.rate_bar, &self.rate_bar_text, rate_snapshot);
 
         self.stack.set_visible_child_name(PAGE_ITEM);
         self.title_label.set_text(&resolved_title);
@@ -404,12 +377,7 @@ impl PriceOverlay {
     ) {
         self.item_view
             .show_exchange_results(result, stack_size, currency_icons);
-        apply_rate_bar(
-            &self.rate_bar,
-            &self.rate_bar_text,
-            &self.rate_label,
-            rate_snapshot,
-        );
+        apply_rate_bar(&self.rate_bar, &self.rate_bar_text, rate_snapshot);
     }
 
     pub fn show_item(
@@ -434,12 +402,7 @@ impl PriceOverlay {
         };
         *self.current_item_title.borrow_mut() = resolved_title.clone();
         self.item_view.load_item(item);
-        apply_rate_bar(
-            &self.rate_bar,
-            &self.rate_bar_text,
-            &self.rate_label,
-            rate_snapshot,
-        );
+        apply_rate_bar(&self.rate_bar, &self.rate_bar_text, rate_snapshot);
 
         self.stack.set_visible_child_name(PAGE_ITEM);
         self.title_label.set_text(&resolved_title);
@@ -468,12 +431,7 @@ impl PriceOverlay {
         rate_snapshot: RateLimitSnapshot,
     ) {
         self.item_view.show_results(result, currency_icons);
-        apply_rate_bar(
-            &self.rate_bar,
-            &self.rate_bar_text,
-            &self.rate_label,
-            rate_snapshot,
-        );
+        apply_rate_bar(&self.rate_bar, &self.rate_bar_text, rate_snapshot);
     }
 
     pub fn set_item_icon(&self, bytes: &[u8]) {
@@ -481,12 +439,7 @@ impl PriceOverlay {
     }
 
     pub fn update_rate_limit(&self, snapshot: RateLimitSnapshot) {
-        apply_rate_bar(
-            &self.rate_bar,
-            &self.rate_bar_text,
-            &self.rate_label,
-            snapshot,
-        );
+        apply_rate_bar(&self.rate_bar, &self.rate_bar_text, snapshot);
     }
 
     pub fn set_hold_modifier(&self, modifier: HoldModifier) {
@@ -494,25 +447,17 @@ impl PriceOverlay {
     }
 }
 
-fn apply_rate_bar(
-    bar: &ProgressBar,
-    bar_text: &Label,
-    label: &Label,
-    snapshot: RateLimitSnapshot,
-) {
+fn apply_rate_bar(bar: &ProgressBar, bar_text: &Label, snapshot: RateLimitSnapshot) {
     let clamped = snapshot.ratio.clamp(0.0, 1.0);
     let pct = (clamped * 100.0).round() as u32;
     bar.set_fraction(clamped);
-    label.set_text(&format!("Rate limit: {pct}%"));
 
     if let Some(secs) = snapshot.blocked_remaining_secs {
         bar_text.set_text(&format!("Rate limited - {secs}s remaining"));
-        bar_text.set_visible(true);
     } else if pct >= 100 {
-        bar_text.set_text("Rate limited");
-        bar_text.set_visible(true);
+        bar_text.set_text("Rate limited (100%)");
     } else {
-        bar_text.set_visible(false);
+        bar_text.set_text(&format!("Rate limit: {pct}%"));
     }
 
     bar.remove_css_class("poe2-rate-green");

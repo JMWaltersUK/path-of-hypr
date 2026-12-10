@@ -262,22 +262,22 @@ progressbar.poe2-rate-bar progress {{
 }}
 
 .poe2-rate-bar-text {{
-    color: #ffffff;
+    color: {fg0};
     font-size: 11px;
     font-weight: 700;
-    text-shadow: 0 1px 2px alpha({bg0_hard}, 0.90);
+    text-shadow: 0 1px 3px alpha({bg0_hard}, 0.95), 0 0 2px alpha({bg0_hard}, 0.85);
 }}
 
 progressbar.poe2-rate-green progress {{
-    background-color: {green_bright};
+    background-color: {green};
 }}
 
 progressbar.poe2-rate-yellow progress {{
-    background-color: {yellow_bright};
+    background-color: {yellow};
 }}
 
 progressbar.poe2-rate-red progress {{
-    background-color: {red_bright};
+    background-color: {red};
 }}
 
 .poe2-item-icon-frame {{
@@ -389,7 +389,9 @@ progressbar.poe2-rate-red progress {{
             fg4 = self.fg4,
             yellow = self.yellow,
             yellow_bright = self.yellow_bright,
+            red = self.red,
             red_bright = self.red_bright,
+            green = self.green,
             green_bright = self.green_bright,
             aqua_bright = self.aqua_bright,
             orange_bright = self.orange_bright,
