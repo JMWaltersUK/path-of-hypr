@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{TradeConfig, TradeStatus};
 use crate::parser::{AffixKind, ItemRarity, ParsedItem};
-use crate::rate_limit::{POLICY_FETCH, POLICY_SEARCH, RateLimiter};
+use crate::rate_limit::{POLICY_EXCHANGE, POLICY_FETCH, POLICY_SEARCH, RateLimiter};
 
 const TRADE2_BASE_URL: &str = "https://www.pathofexile.com/api/trade2";
 const TRADE2_WEB_BASE_URL: &str = "https://www.pathofexile.com/trade2/search/poe2";
@@ -602,7 +602,7 @@ impl TradeClient {
             return Err(TradeError::MissingLeague);
         }
 
-        self.acquire_slot(POLICY_SEARCH)?;
+        self.acquire_slot(POLICY_EXCHANGE)?;
 
         let payload = json!({
             "query": {
@@ -630,7 +630,7 @@ impl TradeClient {
             .post(&url)
             .send_json(&payload)
             .map_err(|err| TradeError::Http(err.to_string()))?;
-        self.sync_rate_headers(&resp, POLICY_SEARCH);
+        self.sync_rate_headers(&resp, POLICY_EXCHANGE);
 
         let resp_status = resp.status().as_u16();
         if resp_status == 429 {
@@ -913,8 +913,24 @@ impl TradeClient {
             .collect();
         let retry_after = parse_retry_after(response);
 
+        if response.status().as_u16() == 429 {
+            warn!(
+                policy = %policy,
+                fallback_policy = %fallback_policy,
+                retry_after = ?retry_after,
+                rules = ?rule_pairs,
+                "received HTTP 429 from PoE 2 Trade API"
+            );
+        }
+
+        // Always update the canonical endpoint policy so acquire_slot stays in sync even if
+        // GGG returns a different x-rate-limit-policy header string.
         self.limiter
-            .update_policy_from_headers(policy, &borrowed, retry_after);
+            .update_policy_from_headers(fallback_policy, &borrowed, retry_after);
+        if policy != fallback_policy {
+            self.limiter
+                .update_policy_from_headers(policy, &borrowed, retry_after);
+        }
     }
 }
 

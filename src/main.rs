@@ -461,19 +461,29 @@ fn spawn_item_icon_fetch(state: &DaemonState, item: ParsedItem, icon_key: String
             let icon_url = if let Some(url) = static_url {
                 Some(url)
             } else if !league.trim().is_empty() {
-                match client.search_and_fetch(
-                    &league,
-                    &item,
-                    &[],
-                    &BaseSearchFilters::default(),
-                    &StatIndex::default(),
-                    1,
-                    TradeStatus::Any,
-                ) {
-                    Ok(res) => res.item_icon,
-                    Err(err) => {
-                        debug!(error = %err, key = %icon_key, "background item icon lookup failed");
-                        None
+                let snap = limiter.snapshot();
+                if snap.blocked_remaining_secs.is_some() || snap.ratio >= 0.50 {
+                    debug!(
+                        ratio = snap.ratio,
+                        key = %icon_key,
+                        "skipping background trade icon lookup to preserve rate limit headroom"
+                    );
+                    None
+                } else {
+                    match client.search_and_fetch(
+                        &league,
+                        &item,
+                        &[],
+                        &BaseSearchFilters::default(),
+                        &StatIndex::default(),
+                        1,
+                        TradeStatus::Any,
+                    ) {
+                        Ok(res) => res.item_icon,
+                        Err(err) => {
+                            debug!(error = %err, key = %icon_key, "background item icon lookup failed");
+                            None
+                        }
                     }
                 }
             } else {

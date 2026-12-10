@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 pub const POLICY_SEARCH: &str = "trade-search-request-limit";
 pub const POLICY_FETCH: &str = "trade-fetch-request-limit";
+pub const POLICY_EXCHANGE: &str = "trade-exchange-request-limit";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitZone {
@@ -78,8 +79,11 @@ impl Bucket {
     }
 
     fn safe_ceiling(&self) -> u32 {
-        // Reserve one slot of headroom when possible so client usage never hits 100%.
-        if self.max_hits > 1 {
+        // Reserve generous headroom so client usage blocks well before GGG's 100% lockout.
+        if self.max_hits >= 10 {
+            let scaled = ((self.max_hits as f64) * 0.85).floor() as u32;
+            scaled.min(self.max_hits - 2).max(1)
+        } else if self.max_hits > 1 {
             self.max_hits - 1
         } else {
             1
@@ -134,6 +138,10 @@ impl RateLimiter {
         policies.insert(
             POLICY_FETCH.to_string(),
             vec![Bucket::new(6, 4), Bucket::new(12, 12)],
+        );
+        policies.insert(
+            POLICY_EXCHANGE.to_string(),
+            vec![Bucket::new(3, 10), Bucket::new(10, 60), Bucket::new(20, 300)],
         );
 
         Self {
