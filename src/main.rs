@@ -462,11 +462,16 @@ fn spawn_item_icon_fetch(state: &DaemonState, item: ParsedItem, icon_key: String
                     );
                     None
                 } else {
+                    let icon_filters = BaseSearchFilters {
+                        match_base: true,
+                        non_unique_only: item.rarity != ItemRarity::Unique,
+                        ..BaseSearchFilters::default()
+                    };
                     match client.search_and_fetch(
                         &league,
                         &item,
                         &[],
-                        &BaseSearchFilters::default(),
+                        &icon_filters,
                         &StatIndex::default(),
                         1,
                         TradeStatus::Any,

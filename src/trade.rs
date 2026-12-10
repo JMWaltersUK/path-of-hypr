@@ -317,6 +317,7 @@ impl FloatBounds {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BaseSearchFilters {
     pub match_base: bool,
+    pub non_unique_only: bool,
     pub item_level: Option<NumericBounds>,
     pub required_level: Option<NumericBounds>,
     pub quality: Option<NumericBounds>,
@@ -339,6 +340,7 @@ impl Default for BaseSearchFilters {
     fn default() -> Self {
         Self {
             match_base: true,
+            non_unique_only: false,
             item_level: None,
             required_level: None,
             quality: None,
@@ -1134,6 +1136,9 @@ pub fn build_search_payload(
         query.insert("type".to_string(), json!(item.base_type));
     }
 
+    if base_filters.non_unique_only {
+        type_filter_entries.insert("rarity".to_string(), json!({ "option": "nonunique" }));
+    }
     if let Some(bounds) = base_filters.item_level
         && !bounds.is_empty()
     {

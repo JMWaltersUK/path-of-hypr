@@ -111,6 +111,7 @@ impl BasePropertyControls {
                 .as_ref()
                 .map(|cb| cb.is_active())
                 .unwrap_or(true),
+            non_unique_only: false,
             item_level: self.item_level.as_ref().and_then(LevelFilterControl::collect_u32),
             required_level: self
                 .required_level
