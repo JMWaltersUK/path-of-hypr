@@ -38,7 +38,7 @@ use crate::ipc::{
     update_hyprland_lua_bind,
 };
 use crate::overlay::PriceOverlay;
-use crate::parser::{ParsedItem, parse_poe2_item};
+use crate::parser::{ItemRarity, ParsedItem, parse_poe2_item};
 use crate::rate_limit::RateLimiter;
 use crate::settings::SettingsUpdate;
 use crate::theme::load_css;
@@ -602,8 +602,18 @@ fn start_trade_search(
                         });
                     });
 
-                    if let Some(url) = icon_url {
-                        let cache_key = item.icon_cache_key();
+                    let cache_key = item.icon_cache_key();
+                    let already_cached = item_icon_cache
+                        .read()
+                        .map(|cache| cache.contains_key(&cache_key))
+                        .unwrap_or(false);
+                    let icon_matches_item =
+                        base_filters.match_base || item.rarity == ItemRarity::Unique;
+
+                    if icon_matches_item
+                        && !already_cached
+                        && let Some(url) = icon_url
+                    {
                         match client.fetch_icon_bytes(&url) {
                             Ok(bytes) => {
                                 if let Ok(mut cache) = item_icon_cache.write() {
