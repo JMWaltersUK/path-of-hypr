@@ -21,12 +21,13 @@ const HYPR_MODULE_SUBPATH: &str = "hypr/config/path-of-hypr.lua";
 
 // Explicit key-state sequence ensures XWayland/Wine sees real Control_L and Alt_L press/release
 // events regardless of which modifier the user bound to trigger the overlay.
+// Release events use empty mods so X11/Wine never drops the key-up under a stale modifier mask.
 const COPY_KEY_SEQUENCE: [(&str, &str, &str); 6] = [
     ("", "Control_L", "down"),
     ("CTRL", "Alt_L", "down"),
     ("CTRL ALT", "c", "down"),
     ("CTRL ALT", "c", "up"),
-    ("CTRL", "Alt_L", "up"),
+    ("", "Alt_L", "up"),
     ("", "Control_L", "up"),
 ];
 
@@ -120,7 +121,11 @@ impl HyprlandClient {
     }
 
     pub fn send_copy_shortcut(&self, window_address: &str) -> Result<(), IpcError> {
-        for (mods, key, state) in COPY_KEY_SEQUENCE {
+        for (idx, (mods, key, state)) in COPY_KEY_SEQUENCE.iter().enumerate() {
+            // Brief pause before releasing modifiers so Wine processes Ctrl+Alt+C first.
+            if idx == 4 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let command = format_send_key_state_command(mods, key, state, window_address);
             let response = send_socket_command(&self.socket_path, &command, self.timeout)?;
             let trimmed = response.trim();
@@ -351,11 +356,11 @@ pub fn update_hyprland_lua_bind(
 
 pub fn modifier_release_keys(modifier: HoldModifier) -> &'static [&'static str] {
     match modifier {
-        HoldModifier::Ctrl => &["Control_L", "Control_R"],
-        HoldModifier::Alt => &["Alt_L", "Alt_R"],
-        HoldModifier::Shift => &["Shift_L", "Shift_R"],
-        HoldModifier::Super => &["Super_L", "Super_R"],
-        HoldModifier::None => &[],
+        HoldModifier::Ctrl => &["Alt_L", "Control_L", "Control_R"],
+        HoldModifier::Alt => &["Control_L", "Alt_L", "Alt_R"],
+        HoldModifier::Shift => &["Alt_L", "Control_L", "Shift_L", "Shift_R"],
+        HoldModifier::Super => &["Alt_L", "Control_L", "Super_L", "Super_R"],
+        HoldModifier::None => &["Alt_L", "Control_L"],
     }
 }
 
@@ -530,9 +535,12 @@ mod tests {
         );
         assert_eq!(
             modifier_release_keys(HoldModifier::Ctrl),
-            &["Control_L", "Control_R"]
+            &["Alt_L", "Control_L", "Control_R"]
         );
-        assert_eq!(modifier_release_keys(HoldModifier::None), &[] as &[&str]);
+        assert_eq!(
+            modifier_release_keys(HoldModifier::None),
+            &["Alt_L", "Control_L"]
+        );
     }
 
     #[test]

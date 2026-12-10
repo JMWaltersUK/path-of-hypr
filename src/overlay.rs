@@ -505,9 +505,7 @@ impl HideContext {
         window.set_visible(false);
 
         let modifier = self.hold_modifier.get();
-        if modifier != HoldModifier::None
-            && let Some(addr) = self.last_target_window.borrow().clone()
-        {
+        if let Some(addr) = self.last_target_window.borrow().clone() {
             (self.on_hide_release_modifier)(modifier, addr);
         }
     }
