@@ -11,6 +11,7 @@ use tracing::warn;
 pub const POLICY_SEARCH: &str = "trade-search-request-limit";
 pub const POLICY_FETCH: &str = "trade-fetch-request-limit";
 pub const POLICY_EXCHANGE: &str = "trade-exchange-request-limit";
+const POLICY_EDGE_GUARD: &str = "cloudflare-edge-guard";
 const POLICY_ICON_PRELOAD: &str = "internal-icon-preload";
 const ICON_PRELOAD_MAX_OVERALL_RATIO: f64 = 0.35;
 const STATE_FILE_NAME: &str = "rate_limit_state.json";
@@ -265,10 +266,12 @@ impl RateLimiter {
         }
 
         let mut max_wait = 0u64;
-        if let Some(buckets) = state.policies.get(policy) {
-            for bucket in buckets {
-                if bucket.effective_hits() >= bucket.safe_ceiling() {
-                    max_wait = max_wait.max(bucket.wait_until_available(now));
+        for check_policy in [policy, POLICY_EDGE_GUARD] {
+            if let Some(buckets) = state.policies.get(check_policy) {
+                for bucket in buckets {
+                    if bucket.effective_hits() >= bucket.safe_ceiling() {
+                        max_wait = max_wait.max(bucket.wait_until_available(now));
+                    }
                 }
             }
         }
@@ -303,10 +306,12 @@ impl RateLimiter {
         }
 
         let mut max_wait = 0u64;
-        if let Some(buckets) = state.policies.get(policy) {
-            for bucket in buckets {
-                if bucket.effective_hits() >= bucket.safe_ceiling() {
-                    max_wait = max_wait.max(bucket.wait_until_available(now));
+        for check_policy in [policy, POLICY_EDGE_GUARD] {
+            if let Some(buckets) = state.policies.get(check_policy) {
+                for bucket in buckets {
+                    if bucket.effective_hits() >= bucket.safe_ceiling() {
+                        max_wait = max_wait.max(bucket.wait_until_available(now));
+                    }
                 }
             }
         }
@@ -319,6 +324,13 @@ impl RateLimiter {
         }
 
         if let Some(buckets) = state.policies.get_mut(policy) {
+            for bucket in buckets {
+                bucket.hits.push_back(now);
+            }
+        }
+        if policy != POLICY_EDGE_GUARD
+            && let Some(buckets) = state.policies.get_mut(POLICY_EDGE_GUARD)
+        {
             for bucket in buckets {
                 bucket.hits.push_back(now);
             }
@@ -458,6 +470,12 @@ fn default_limiter_state() -> LimiterState {
     policies.insert(
         POLICY_EXCHANGE.to_string(),
         vec![Bucket::new(3, 10), Bucket::new(10, 60), Bucket::new(20, 300)],
+    );
+    // Cloudflare WAF in front of pathofexile.com trips a 600s 429 around ~27-31 unauthenticated
+    // requests per 5-10 minutes; this guard caps total Trade API traffic safely below that edge.
+    policies.insert(
+        POLICY_EDGE_GUARD.to_string(),
+        vec![Bucket::new(22, 300), Bucket::new(28, 600)],
     );
     // Internal-only pacing for cosmetic icon preloads: max 1/6s, 4/min, 8/5min.
     policies.insert(
@@ -771,5 +789,22 @@ mod tests {
             None,
         );
         assert!(!limiter.try_acquire_icon_preload_at(later));
+    }
+
+    #[test]
+    fn cloudflare_edge_guard_caps_combined_search_and_fetch_traffic() {
+        let limiter = RateLimiter::new();
+        let mut t = Instant::now();
+
+        // 9 search+fetch pairs = 18 total API requests within 5 minutes (safe ceiling of 22).
+        for _ in 0..9 {
+            assert!(limiter.try_acquire_at(t, POLICY_SEARCH).is_ok());
+            assert!(limiter.try_acquire_at(t, POLICY_FETCH).is_ok());
+            t += Duration::from_secs(15);
+        }
+
+        // The 10th pair must be paused by the Cloudflare edge guard before hitting Cloudflare's 429.
+        assert!(limiter.try_acquire_at(t, POLICY_SEARCH).is_err());
+        assert!(limiter.snapshot_at(t).ratio >= 0.80);
     }
 }
