@@ -1084,15 +1084,24 @@ impl TradeClient {
                 let mods: Vec<String> = entry
                     .item
                     .enchant_mods
-                    .into_iter()
-                    .chain(entry.item.implicit_mods)
-                    .chain(entry.item.rune_mods)
-                    .chain(entry.item.fractured_mods)
-                    .chain(entry.item.explicit_mods)
-                    .chain(entry.item.desecrated_mods)
-                    .map(|m| crate::parser::strip_bracket_markup(&m))
+                    .iter()
+                    .chain(entry.item.implicit_mods.iter())
+                    .chain(entry.item.rune_mods.iter())
+                    .chain(entry.item.fractured_mods.iter())
+                    .chain(entry.item.explicit_mods.iter())
+                    .chain(entry.item.desecrated_mods.iter())
+                    .filter_map(Value::as_str)
+                    .map(crate::parser::strip_bracket_markup)
                     .filter(|m| !m.is_empty())
                     .collect();
+                let whisper = entry
+                    .listing
+                    .whisper
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string);
                 listings.push(TradeListing {
                     price_amount: price.amount,
                     price_currency: price.currency,
@@ -1102,7 +1111,7 @@ impl TradeClient {
                     item_icon: entry.item.icon,
                     ilvl: entry.item.ilvl,
                     instant_buyout,
-                    whisper: entry.listing.whisper.filter(|w| !w.trim().is_empty()),
+                    whisper,
                     mods,
                 });
             }
@@ -1836,7 +1845,7 @@ struct FetchListing {
     #[serde(default)]
     method: Option<String>,
     #[serde(default)]
-    whisper: Option<String>,
+    whisper: Option<Value>,
 }
 
 impl FetchListing {
@@ -1871,17 +1880,17 @@ struct FetchItem {
     icon: Option<String>,
     ilvl: Option<u32>,
     #[serde(default)]
-    enchant_mods: Vec<String>,
+    enchant_mods: Vec<Value>,
     #[serde(default)]
-    implicit_mods: Vec<String>,
+    implicit_mods: Vec<Value>,
     #[serde(default)]
-    rune_mods: Vec<String>,
+    rune_mods: Vec<Value>,
     #[serde(default)]
-    fractured_mods: Vec<String>,
+    fractured_mods: Vec<Value>,
     #[serde(default)]
-    explicit_mods: Vec<String>,
+    explicit_mods: Vec<Value>,
     #[serde(default)]
-    desecrated_mods: Vec<String>,
+    desecrated_mods: Vec<Value>,
 }
 
 #[cfg(test)]
@@ -2334,5 +2343,27 @@ mod tests {
                 "Uncut Skill Gem (Level 19)".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn tolerates_non_string_whisper_or_mod_entries_in_fetch_response() {
+        let raw = r#"{
+            "result": [{
+                "listing": {
+                    "indexed": "2026-12-10T22:00:00Z",
+                    "account": { "name": "seller" },
+                    "price": { "amount": 5.0, "currency": "divine" },
+                    "whisper": { "unexpected": true }
+                },
+                "item": {
+                    "name": "Foe Gnarl",
+                    "typeLine": "Siphoning Wand",
+                    "explicitMods": ["+5 to Level of all Fire Spell Skills", { "nested": 1 }],
+                    "runeMods": [{ "id": "rune" }]
+                }
+            }]
+        }"#;
+        let parsed: FetchResponse = serde_json::from_str(raw).expect("parse tolerant fetch");
+        assert_eq!(parsed.result.len(), 1);
     }
 }
