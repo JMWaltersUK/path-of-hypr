@@ -19,6 +19,7 @@ pub enum AffixKind {
     Crafted,
     Desecrated,
     Sanctum,
+    Pseudo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,6 +29,7 @@ pub enum AffixSlot {
     Suffix,
     Enchant,
     Rune,
+    Pseudo,
     Other,
 }
 
@@ -73,6 +75,7 @@ pub struct ParsedItem {
     pub properties: ItemProperties,
     pub corrupted: bool,
     pub mirrored: bool,
+    pub unidentified: bool,
     pub affixes: Vec<ParsedAffix>,
 }
 
@@ -124,6 +127,7 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
     let mut chaos_avg_dmg: Option<f64> = None;
     let mut corrupted = false;
     let mut mirrored = false;
+    let mut unidentified = false;
     let mut affixes = Vec::new();
 
     // Find the section containing Item Class / Rarity (skipping any leading unusable-item banner).
@@ -197,8 +201,11 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
                 mirrored = true;
                 continue;
             }
-            if single.eq_ignore_ascii_case("Unidentified")
-                || single.eq_ignore_ascii_case("Split")
+            if single.eq_ignore_ascii_case("Unidentified") {
+                unidentified = true;
+                continue;
+            }
+            if single.eq_ignore_ascii_case("Split")
                 || single.eq_ignore_ascii_case("Sanctified")
                 || single.eq_ignore_ascii_case("Foil")
             {
@@ -223,13 +230,15 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
             stack_size = Some(stack);
             continue;
         }
-        if rarity == ItemRarity::Currency {
+        // Gems and currency (including uncut gems) have no rollable affixes; only their
+        // level, quality, and socket lines are meaningful for pricing.
+        if matches!(rarity, ItemRarity::Gem | ItemRarity::Currency) {
+            parse_gem_properties(section, &mut properties);
             continue;
         }
         if is_non_affix_section(section) {
             parse_item_properties(
                 section,
-                rarity,
                 &mut properties,
                 &mut phys_avg_dmg,
                 &mut ele_avg_dmg,
@@ -260,6 +269,9 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
         }
     }
 
+    let pseudo_affixes = crate::pseudo::compute_pseudo_affixes(&affixes);
+    affixes.extend(pseudo_affixes);
+
     ParsedItem {
         item_class,
         rarity,
@@ -271,6 +283,7 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
         properties,
         corrupted,
         mirrored,
+        unidentified,
         affixes,
     }
 }
@@ -378,7 +391,6 @@ fn parse_leading_u32(raw: &str) -> Option<u32> {
 
 fn parse_item_properties(
     lines: &[&str],
-    rarity: ItemRarity,
     props: &mut ItemProperties,
     phys_avg: &mut Option<f64>,
     ele_avg: &mut Option<f64>,
@@ -421,10 +433,21 @@ fn parse_item_properties(
             }
         } else if let Some(rest) = line.strip_prefix("Waystone Tier:") {
             props.waystone_tier = parse_leading_u32(rest);
-        } else if rarity == ItemRarity::Gem
-            && let Some(rest) = line.strip_prefix("Level:")
-        {
+        }
+    }
+}
+
+fn parse_gem_properties(lines: &[&str], props: &mut ItemProperties) {
+    for &line in lines {
+        if let Some(rest) = line.strip_prefix("Level:") {
             props.gem_level = parse_leading_u32(rest);
+        } else if let Some(rest) = line.strip_prefix("Quality:") {
+            props.quality = parse_leading_u32(rest);
+        } else if let Some(rest) = line.strip_prefix("Sockets:") {
+            let count = count_sockets(rest);
+            if count > 0 {
+                props.sockets = Some(count);
+            }
         }
     }
 }
@@ -667,7 +690,7 @@ fn strip_suffix_ignore_ascii_case<'a>(input: &'a str, suffix: &str) -> Option<&'
     }
 }
 
-fn strip_bracket_markup(input: &str) -> String {
+pub fn strip_bracket_markup(input: &str) -> String {
     if !input.contains('[') {
         return input.to_string();
     }
@@ -1088,5 +1111,94 @@ Right click this item then left click a magic, rare or unique item to apply it.
         assert_eq!(parsed.base_type, "Divine Orb");
         assert_eq!(parsed.stack_size, Some(10));
         assert!(parsed.affixes.is_empty());
+    }
+
+    #[test]
+    fn parses_skill_gem_properties_without_treating_gem_text_as_affixes() {
+        let sample = "\
+Item Class: Skill Gems
+Rarity: Gem
+Blood Hunt
+--------
+Attack, AoE, Melee, Strike, Physical, Payoff
+Level: 21
+Cost: 39 Mana
+Attack Damage: 268%
+Quality: +23%
+--------
+Requires: Level 90, 6 Str
+--------
+Lunge at a target and skewers them. Hitting an enemy that has suffered Blood Loss will cause a blood explosion.
+--------
++1 Level from Corruption
+Sockets: S S S S S
+--------
+Corrupted
+";
+        let parsed = parse_poe2_item(sample);
+        assert_eq!(parsed.rarity, ItemRarity::Gem);
+        assert_eq!(parsed.base_type, "Blood Hunt");
+        assert_eq!(parsed.properties.gem_level, Some(21));
+        assert_eq!(parsed.properties.quality, Some(23));
+        assert_eq!(parsed.properties.sockets, Some(5));
+        assert_eq!(parsed.required_level, Some(90));
+        assert!(parsed.corrupted);
+        assert!(parsed.affixes.is_empty());
+    }
+
+    #[test]
+    fn parses_uncut_gem_level_and_unidentified_flag() {
+        let uncut = "\
+Item Class: Uncut Gems
+Rarity: Currency
+Uncut Skill Gem
+--------
+Level: 19
+--------
+Right click to reveal a Skill Gem.
+";
+        let parsed = parse_poe2_item(uncut);
+        assert_eq!(parsed.base_type, "Uncut Skill Gem");
+        assert_eq!(parsed.properties.gem_level, Some(19));
+        assert!(parsed.affixes.is_empty());
+
+        let unid = "\
+Item Class: Belts
+Rarity: Unique
+Utility Belt
+--------
+Item Level: 82
+--------
+Unidentified
+";
+        let parsed_unid = parse_poe2_item(unid);
+        assert!(parsed_unid.unidentified);
+        assert!(parsed_unid.affixes.is_empty());
+    }
+
+    #[test]
+    fn appends_pseudo_total_rows_for_rare_gear() {
+        let ring = "\
+Item Class: Rings
+Rarity: Rare
+Doom Band
+Ruby Ring
+--------
+Item Level: 80
+--------
+{ Suffix Modifier \"of Flames\" (Tier: 2) }
++30(25-35)% to Fire Resistance
+{ Suffix Modifier \"of Frost\" (Tier: 3) }
++20(15-25)% to Cold Resistance
+";
+        let parsed = parse_poe2_item(ring);
+        let pseudo: Vec<&ParsedAffix> = parsed
+            .affixes
+            .iter()
+            .filter(|a| a.slot == AffixSlot::Pseudo)
+            .collect();
+        assert_eq!(pseudo.len(), 1);
+        assert_eq!(pseudo[0].display_text, "+50% total Elemental Resistance");
+        assert_eq!(pseudo[0].kind, AffixKind::Pseudo);
     }
 }

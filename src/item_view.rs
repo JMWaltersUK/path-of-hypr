@@ -1,16 +1,21 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::process::Command;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, Entry, Grid, Image, Label, Orientation, PolicyType,
-    ScrolledWindow, Separator, Stack, StackTransitionType, gdk, glib,
+    Align, Box as GtkBox, Button, CheckButton, Entry, GestureClick, Grid, Image, Label,
+    Orientation, PolicyType, Revealer, RevealerTransitionType, ScrolledWindow, Separator, Stack,
+    StackTransitionType, gdk, glib,
 };
 use tracing::warn;
 
+use crate::clipboard::copy_text_to_clipboard;
+use crate::config::RangeSettings;
 use crate::parser::{AffixKind, AffixSlot, ItemRarity, ParsedAffix, ParsedItem};
+use crate::ranges::prefill_bounds;
+use crate::relative_time::{listing_age_label, unix_now};
 use crate::trade::{
     AffixFilter, BaseSearchFilters, FloatBounds, NinjaCurrencyResult, NumericBounds,
     TradeSearchResult, trade_website_url,
@@ -70,6 +75,10 @@ impl LevelFilterControl {
 #[derive(Default)]
 struct BasePropertyControls {
     match_base: Option<CheckButton>,
+    corrupted: Option<CheckButton>,
+    mirrored: Option<CheckButton>,
+    unidentified: Option<CheckButton>,
+    is_unique: bool,
     item_level: Option<LevelFilterControl>,
     required_level: Option<LevelFilterControl>,
     quality: Option<LevelFilterControl>,
@@ -90,6 +99,10 @@ struct BasePropertyControls {
 
 impl BasePropertyControls {
     fn collect(&self) -> BaseSearchFilters {
+        let unidentified_checked = self
+            .unidentified
+            .as_ref()
+            .is_some_and(|cb| cb.is_active());
         BaseSearchFilters {
             match_base: self
                 .match_base
@@ -97,6 +110,26 @@ impl BasePropertyControls {
                 .map(|cb| cb.is_active())
                 .unwrap_or(true),
             non_unique_only: false,
+            rarity_option: if unidentified_checked && self.is_unique {
+                Some("unique")
+            } else {
+                None
+            },
+            corrupted: self
+                .corrupted
+                .as_ref()
+                .filter(|cb| cb.is_active())
+                .map(|_| true),
+            mirrored: self
+                .mirrored
+                .as_ref()
+                .filter(|cb| cb.is_active())
+                .map(|_| true),
+            identified: if unidentified_checked {
+                Some(false)
+            } else {
+                None
+            },
             item_level: self.item_level.as_ref().and_then(LevelFilterControl::collect_u32),
             required_level: self
                 .required_level
@@ -154,12 +187,15 @@ pub struct ItemView {
     icon_placeholder: Label,
     item_meta_box: GtkBox,
     base_props_box: GtkBox,
+    ninja_ref_label: Label,
     base_controls: Rc<RefCell<BasePropertyControls>>,
+    range_settings: Rc<Cell<RangeSettings>>,
     currency_state: Rc<RefCell<Option<CurrencyState>>>,
     affixes_box: GtkBox,
     affix_rows: Rc<RefCell<Vec<AffixRowControl>>>,
     current_item: Rc<RefCell<Option<ParsedItem>>>,
     status_label: Label,
+    price_summary_label: Label,
     results_stack: Stack,
     results_box: GtkBox,
     results_scroll: ScrolledWindow,
@@ -169,6 +205,7 @@ pub struct ItemView {
 
 impl ItemView {
     pub fn new(
+        initial_range_settings: RangeSettings,
         on_search: Rc<dyn Fn(ParsedItem, Vec<AffixFilter>, BaseSearchFilters)>,
         on_currency_lookup: Rc<dyn Fn(String, String, u32, bool)>,
     ) -> Self {
@@ -248,8 +285,16 @@ impl ItemView {
             .visible(false)
             .build();
 
+        let ninja_ref_label = Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .build();
+        ninja_ref_label.add_css_class("poe2-ninja-ref-banner");
+
         top_section.append(&item_header_box);
         top_section.append(&base_props_box);
+        top_section.append(&ninja_ref_label);
 
         let affixes_box = GtkBox::builder()
             .orientation(Orientation::Vertical)
@@ -288,6 +333,13 @@ impl ItemView {
             .build();
         status_label.add_css_class("poe2-overlay-hint");
 
+        let price_summary_label = Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .build();
+        price_summary_label.add_css_class("poe2-summary-banner");
+
         let placeholder_label = Label::builder()
             .label("Search to populate results")
             .halign(Align::Center)
@@ -325,6 +377,7 @@ impl ItemView {
         open_web_btn.set_sensitive(false);
 
         right_col.append(&status_label);
+        right_col.append(&price_summary_label);
         right_col.append(&results_stack);
         right_col.append(&open_web_btn);
 
@@ -333,6 +386,7 @@ impl ItemView {
 
         let base_controls: Rc<RefCell<BasePropertyControls>> =
             Rc::new(RefCell::new(BasePropertyControls::default()));
+        let range_settings = Rc::new(Cell::new(initial_range_settings));
         let currency_state: Rc<RefCell<Option<CurrencyState>>> = Rc::new(RefCell::new(None));
         let affix_rows: Rc<RefCell<Vec<AffixRowControl>>> = Rc::new(RefCell::new(Vec::new()));
         let current_item: Rc<RefCell<Option<ParsedItem>>> = Rc::new(RefCell::new(None));
@@ -377,18 +431,30 @@ impl ItemView {
             icon_placeholder,
             item_meta_box,
             base_props_box,
+            ninja_ref_label,
             base_controls,
+            range_settings,
             currency_state,
             affixes_box,
             affix_rows,
             current_item,
             status_label,
+            price_summary_label,
             results_stack,
             results_box,
             results_scroll,
             open_web_btn,
             last_web_url,
         }
+    }
+
+    pub fn set_range_settings(&self, settings: RangeSettings) {
+        self.range_settings.set(settings);
+    }
+
+    pub fn set_ninja_reference(&self, text: &str) {
+        self.ninja_ref_label.set_text(text);
+        self.ninja_ref_label.set_visible(true);
     }
 
     pub fn widget(&self) -> &Grid {
@@ -398,6 +464,8 @@ impl ItemView {
     pub fn load_currency_item(&self, item: ParsedItem, want_id: String) {
         self.clear_icon();
         self.clear_results();
+        self.price_summary_label.set_visible(false);
+        self.ninja_ref_label.set_visible(false);
         *self.last_web_url.borrow_mut() = None;
         self.open_web_btn.set_sensitive(false);
         clear_box(&self.item_meta_box);
@@ -454,6 +522,8 @@ impl ItemView {
         *self.currency_state.borrow_mut() = None;
         self.clear_icon();
         self.clear_results();
+        self.price_summary_label.set_visible(false);
+        self.ninja_ref_label.set_visible(false);
         *self.last_web_url.borrow_mut() = None;
         self.open_web_btn.set_sensitive(false);
         clear_box(&self.item_meta_box);
@@ -490,14 +560,50 @@ impl ItemView {
             self.item_meta_box.append(&base_label);
         }
 
-        let mut controls = BasePropertyControls::default();
+        let mut controls = BasePropertyControls {
+            is_unique: item.rarity == ItemRarity::Unique,
+            ..BasePropertyControls::default()
+        };
 
         if !item.base_type.is_empty() {
-            let match_base_check = CheckButton::with_label(&format!("Match Base ({})", item.base_type));
-            match_base_check.set_active(item.rarity == ItemRarity::Unique);
+            let match_base_check =
+                CheckButton::with_label(&format!("Match Base ({})", item.base_type));
+            match_base_check.set_active(matches!(
+                item.rarity,
+                ItemRarity::Unique | ItemRarity::Gem
+            ));
             match_base_check.add_css_class("poe2-affix-label");
             self.item_meta_box.append(&match_base_check);
             controls.match_base = Some(match_base_check);
+        }
+
+        if item.corrupted || item.mirrored || item.unidentified {
+            let flags_row = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(10)
+                .build();
+            if item.corrupted {
+                let cb = CheckButton::with_label("Corrupted");
+                cb.set_active(false);
+                cb.add_css_class("poe2-affix-label");
+                flags_row.append(&cb);
+                controls.corrupted = Some(cb);
+            }
+            if item.mirrored {
+                let cb = CheckButton::with_label("Mirrored");
+                cb.set_active(false);
+                cb.add_css_class("poe2-affix-label");
+                flags_row.append(&cb);
+                controls.mirrored = Some(cb);
+            }
+            if item.unidentified {
+                let cb = CheckButton::with_label("Unidentified");
+                cb.set_active(item.rarity == ItemRarity::Unique);
+                cb.add_css_class("poe2-affix-label");
+                flags_row.append(&cb);
+                controls.unidentified = Some(cb);
+            }
+            self.item_meta_box.append(&flags_row);
         }
 
         controls.item_level = item.item_level.map(|ilvl| {
@@ -574,7 +680,8 @@ impl ItemView {
         self.sync_icon_frame_size(None);
 
         // Group affixes into visibly separated sections with centered titles.
-        let sections: [(&str, AffixSlot); 6] = [
+        let sections: [(&str, AffixSlot); 7] = [
+            ("Totals", AffixSlot::Pseudo),
             ("Implicits", AffixSlot::Implicit),
             ("Enchants", AffixSlot::Enchant),
             ("Runes", AffixSlot::Rune),
@@ -583,6 +690,7 @@ impl ItemView {
             ("Modifiers", AffixSlot::Other),
         ];
 
+        let active_range = self.range_settings.get();
         let mut rows = Vec::with_capacity(item.affixes.len());
         for (title, slot) in sections {
             let group: Vec<&ParsedAffix> = item
@@ -596,7 +704,7 @@ impl ItemView {
 
             self.affixes_box.append(&build_section_divider(title));
             for affix in group {
-                let (row_box, control) = build_affix_row(affix);
+                let (row_box, control) = build_affix_row(affix, active_range);
                 self.affixes_box.append(&row_box);
                 rows.push(control);
             }
@@ -679,10 +787,18 @@ impl ItemView {
         &self,
         result: &TradeSearchResult,
         currency_icons: &HashMap<String, Vec<u8>>,
+        price_summary: Option<&str>,
     ) {
         self.clear_results();
         self.results_stack.set_visible_child_name("list");
         self.results_scroll.vadjustment().set_value(0.0);
+
+        if let Some(summary_text) = price_summary {
+            self.price_summary_label.set_text(summary_text);
+            self.price_summary_label.set_visible(true);
+        } else {
+            self.price_summary_label.set_visible(false);
+        }
 
         if !result.query_id.is_empty() && !result.league.is_empty() {
             let url = trade_website_url(&result.league, &result.query_id);
@@ -725,12 +841,18 @@ impl ItemView {
             }
         }
 
+        let now_unix = unix_now();
         for listing in &result.listings {
+            let card = GtkBox::builder()
+                .orientation(Orientation::Vertical)
+                .spacing(0)
+                .build();
+            card.add_css_class("poe2-listing-row");
+
             let row = GtkBox::builder()
                 .orientation(Orientation::Horizontal)
                 .spacing(10)
                 .build();
-            row.add_css_class("poe2-listing-row");
 
             let price_box = GtkBox::builder()
                 .orientation(Orientation::Horizontal)
@@ -796,24 +918,94 @@ impl ItemView {
             info_col.append(&name_label);
             info_col.append(&meta_label);
 
+            let badge_col = GtkBox::builder()
+                .orientation(Orientation::Vertical)
+                .spacing(2)
+                .halign(Align::End)
+                .valign(Align::Center)
+                .build();
+
             let trade_badge = Label::builder()
                 .label(if listing.instant_buyout {
                     "Instant"
                 } else {
                     "In-Person"
                 })
-                .valign(Align::Center)
+                .halign(Align::End)
                 .build();
             trade_badge.add_css_class(if listing.instant_buyout {
                 "poe2-badge-instant"
             } else {
                 "poe2-badge-in-person"
             });
+            badge_col.append(&trade_badge);
+
+            if let Some(age) = listing_age_label(&listing.indexed, now_unix) {
+                let age_label = Label::builder()
+                    .label(&age)
+                    .halign(Align::End)
+                    .build();
+                age_label.add_css_class("poe2-listing-age");
+                badge_col.append(&age_label);
+            }
 
             row.append(&price_box);
             row.append(&info_col);
-            row.append(&trade_badge);
-            self.results_box.append(&row);
+            row.append(&badge_col);
+            card.append(&row);
+
+            let has_whisper = !listing.instant_buyout && listing.whisper.is_some();
+            if !listing.mods.is_empty() || has_whisper {
+                let details_box = GtkBox::builder()
+                    .orientation(Orientation::Vertical)
+                    .spacing(3)
+                    .build();
+                details_box.add_css_class("poe2-listing-mods-box");
+
+                for mod_line in &listing.mods {
+                    let mod_label = Label::builder()
+                        .label(mod_line)
+                        .xalign(0.0)
+                        .wrap(true)
+                        .build();
+                    mod_label.add_css_class("poe2-listing-mod-line");
+                    details_box.append(&mod_label);
+                }
+
+                if has_whisper && let Some(whisper_text) = listing.whisper.clone() {
+                    let whisper_btn = Button::with_label("Copy Whisper");
+                    whisper_btn.add_css_class("poe2-whisper-btn");
+                    whisper_btn.set_halign(Align::Start);
+                    whisper_btn.set_margin_top(4);
+                    whisper_btn.connect_clicked(move |btn| {
+                        match copy_text_to_clipboard(&whisper_text) {
+                            Ok(()) => btn.set_label("Whisper Copied!"),
+                            Err(err) => {
+                                warn!(error = %err, "failed to copy trade whisper to clipboard");
+                                btn.set_label("Copy Failed");
+                            }
+                        }
+                    });
+                    details_box.append(&whisper_btn);
+                }
+
+                let revealer = Revealer::builder()
+                    .transition_type(RevealerTransitionType::SlideDown)
+                    .transition_duration(120)
+                    .reveal_child(false)
+                    .child(&details_box)
+                    .build();
+                card.append(&revealer);
+
+                let click = GestureClick::new();
+                let revealer_toggle = revealer.clone();
+                click.connect_released(move |_, _, _, _| {
+                    revealer_toggle.set_reveal_child(!revealer_toggle.reveals_child());
+                });
+                row.add_controller(click);
+            }
+
+            self.results_box.append(&card);
         }
     }
 
@@ -1094,7 +1286,7 @@ fn build_section_divider(title: &str) -> GtkBox {
     row
 }
 
-fn build_affix_row(affix: &ParsedAffix) -> (GtkBox, AffixRowControl) {
+fn build_affix_row(affix: &ParsedAffix, range_settings: RangeSettings) -> (GtkBox, AffixRowControl) {
     let row_box = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(6)
@@ -1119,13 +1311,16 @@ fn build_affix_row(affix: &ParsedAffix) -> (GtkBox, AffixRowControl) {
         .build();
     text_label.add_css_class("poe2-affix-label");
 
+    let (prefill_min, prefill_max) =
+        prefill_bounds(affix, range_settings.mode, range_settings.percent);
+
     let min_entry = Entry::builder()
         .placeholder_text("min")
         .width_chars(4)
         .max_width_chars(6)
         .build();
     min_entry.add_css_class("poe2-bound-entry");
-    if let Some(min_val) = affix.default_min {
+    if let Some(min_val) = prefill_min {
         min_entry.set_text(&format_number(min_val));
     }
 
@@ -1135,7 +1330,7 @@ fn build_affix_row(affix: &ParsedAffix) -> (GtkBox, AffixRowControl) {
         .max_width_chars(6)
         .build();
     max_entry.add_css_class("poe2-bound-entry");
-    if let Some(max_val) = affix.default_max {
+    if let Some(max_val) = prefill_max {
         max_entry.set_text(&format_number(max_val));
     }
 

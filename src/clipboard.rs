@@ -80,6 +80,17 @@ pub fn read_clipboard_text() -> Result<Option<String>, ClipboardError> {
     }
 }
 
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), ClipboardError> {
+    let mut opts = CopyOptions::new();
+    opts.clipboard(CopyClipboardType::Regular);
+    opts.seat(CopySeat::All);
+    opts.copy(
+        Source::Bytes(text.as_bytes().to_vec().into_boxed_slice()),
+        CopyMimeType::Text,
+    )
+    .map_err(|err| ClipboardError::WriteFailed(err.to_string()))
+}
+
 fn write_clipboard_sentinel(sentinel: &str) -> Result<(), ClipboardError> {
     let mut opts = CopyOptions::new();
     opts.clipboard(CopyClipboardType::Regular);

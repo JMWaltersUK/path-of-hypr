@@ -11,7 +11,7 @@ use gtk4::{
 };
 use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 
-use crate::config::{Config, HoldModifier};
+use crate::config::{Config, HoldModifier, RangeSettings};
 use crate::item_view::ItemView;
 use crate::parser::ParsedItem;
 use crate::rate_limit::{RateLimitSnapshot, RateLimitZone, RateLimiter};
@@ -51,6 +51,7 @@ impl PriceOverlay {
         on_save_settings: Rc<dyn Fn(SettingsUpdate) -> Result<String, String>>,
         on_search: Rc<dyn Fn(ParsedItem, Vec<AffixFilter>, BaseSearchFilters)>,
         on_currency_lookup: Rc<dyn Fn(String, String, u32, bool)>,
+        on_hide_release_modifier: Rc<dyn Fn(HoldModifier, String)>,
     ) -> Self {
         let deadzone_px = config.overlay.deadzone_px.max(config.overlay.margin_px).max(0);
 
@@ -139,7 +140,11 @@ impl PriceOverlay {
             .vexpand(true)
             .build();
 
-        let item_view = Rc::new(ItemView::new(on_search, on_currency_lookup));
+        let item_view = Rc::new(ItemView::new(
+            config.trade.range_settings(),
+            on_search,
+            on_currency_lookup,
+        ));
         let current_item_title = Rc::new(RefCell::new(default_title.clone()));
 
         let stack_back = stack.clone();
@@ -210,6 +215,9 @@ impl PriceOverlay {
             default_title: default_title.clone(),
             settings_btn: settings_btn.clone(),
             stack: stack.clone(),
+            hold_modifier: Rc::clone(&hold_modifier),
+            last_target_window: Rc::new(RefCell::new(None)),
+            on_hide_release_modifier,
         };
 
         let deadzone_motion = EventControllerMotion::new();
@@ -316,6 +324,10 @@ impl PriceOverlay {
         }
     }
 
+    pub fn set_target_window_address(&self, address: String) {
+        *self.hide_ctx.last_target_window.borrow_mut() = Some(address);
+    }
+
     pub fn hide_if_visible(&self) {
         if self.window.is_visible() {
             self.hide_ctx.hide(&self.window);
@@ -419,10 +431,20 @@ impl PriceOverlay {
         &self,
         result: &TradeSearchResult,
         currency_icons: &HashMap<String, Vec<u8>>,
+        price_summary: Option<&str>,
         rate_snapshot: RateLimitSnapshot,
     ) {
-        self.item_view.show_results(result, currency_icons);
+        self.item_view
+            .show_results(result, currency_icons, price_summary);
         apply_rate_bar(&self.rate_bar, &self.rate_bar_text, rate_snapshot);
+    }
+
+    pub fn set_ninja_reference(&self, text: &str) {
+        self.item_view.set_ninja_reference(text);
+    }
+
+    pub fn set_range_settings(&self, settings: RangeSettings) {
+        self.item_view.set_range_settings(settings);
     }
 
     pub fn set_item_icon(&self, bytes: &[u8]) {
@@ -468,6 +490,9 @@ struct HideContext {
     default_title: String,
     settings_btn: Button,
     stack: Stack,
+    hold_modifier: Rc<Cell<HoldModifier>>,
+    last_target_window: Rc<RefCell<Option<String>>>,
+    on_hide_release_modifier: Rc<dyn Fn(HoldModifier, String)>,
 }
 
 impl HideContext {
@@ -478,6 +503,13 @@ impl HideContext {
         self.stack.set_visible_child_name(PAGE_ITEM);
         window.set_keyboard_mode(KeyboardMode::None);
         window.set_visible(false);
+
+        let modifier = self.hold_modifier.get();
+        if modifier != HoldModifier::None
+            && let Some(addr) = self.last_target_window.borrow().clone()
+        {
+            (self.on_hide_release_modifier)(modifier, addr);
+        }
     }
 }
 

@@ -417,6 +417,59 @@ progressbar.poe2-rate-red progress {{
     font-size: 16px;
     font-weight: 600;
 }}
+
+.poe2-summary-banner {{
+    background-color: alpha({bg1}, 0.88);
+    color: {yellow_bright};
+    border: 1px solid alpha({yellow}, 0.55);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}}
+
+.poe2-ninja-ref-banner {{
+    background-color: alpha({aqua}, 0.16);
+    color: {aqua_bright};
+    border: 1px solid alpha({aqua_bright}, 0.50);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+.poe2-listing-age {{
+    color: {fg4};
+    font-size: 10px;
+}}
+
+.poe2-listing-mods-box {{
+    border-top: 1px solid alpha({bg3}, 0.65);
+    margin-top: 6px;
+    padding-top: 6px;
+}}
+
+.poe2-listing-mod-line {{
+    color: {fg2};
+    font-size: 11px;
+}}
+
+.poe2-whisper-btn {{
+    background-color: {bg2};
+    color: {fg0};
+    border: 1px solid {bg3};
+    border-radius: 4px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    min-height: 0;
+}}
+
+.poe2-whisper-btn:hover {{
+    background-color: {yellow};
+    color: {bg0_hard};
+    border-color: {yellow_bright};
+}}
 "#,
             bg0_hard = self.bg0_hard,
             bg0 = self.bg0,

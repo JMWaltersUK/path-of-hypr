@@ -7,7 +7,7 @@ use gtk4::{
     ToggleButton,
 };
 
-use crate::config::{Config, HoldModifier, TradeStatus};
+use crate::config::{Config, HoldModifier, RangeMode, TradeStatus};
 use crate::trade::LeagueInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub struct SettingsUpdate {
     pub trigger_key: String,
     pub league: String,
     pub trade_status: TradeStatus,
+    pub range_mode: RangeMode,
+    pub range_percent: u8,
 }
 
 pub struct SettingsView {
@@ -24,6 +26,8 @@ pub struct SettingsView {
     trigger_key_entry: Entry,
     league_dropdown: DropDown,
     status_dropdown: DropDown,
+    range_mode_dropdown: DropDown,
+    range_percent_entry: Entry,
     leagues: Rc<RefCell<Vec<LeagueInfo>>>,
     status_label: Label,
 }
@@ -77,10 +81,26 @@ impl SettingsView {
         status_dropdown.set_halign(Align::Fill);
         status_dropdown.add_css_class("poe2-settings-dropdown");
 
+        let range_mode_dropdown = DropDown::from_strings(&RangeMode::LABELS);
+        range_mode_dropdown.set_selected(config.trade.default_range.index());
+        range_mode_dropdown.set_hexpand(true);
+        range_mode_dropdown.set_halign(Align::Fill);
+        range_mode_dropdown.add_css_class("poe2-settings-dropdown");
+
+        let range_percent_entry = Entry::builder()
+            .text(config.trade.default_range_percent.to_string())
+            .placeholder_text("90")
+            .hexpand(true)
+            .halign(Align::Fill)
+            .build();
+        range_percent_entry.add_css_class("poe2-settings-entry");
+
         attach_row(&grid, 0, "Hold Modifier", &modifier_dropdown);
         attach_row(&grid, 1, "Trigger Key", &trigger_key_entry);
         attach_row(&grid, 2, "League", &league_dropdown);
         attach_row(&grid, 3, "Trade", &status_dropdown);
+        attach_row(&grid, 4, "Roll Range", &range_mode_dropdown);
+        attach_row(&grid, 5, "Roll Percent %", &range_percent_entry);
 
         let status_label = Label::builder()
             .xalign(0.0)
@@ -119,6 +139,8 @@ impl SettingsView {
         let trigger_ref = trigger_key_entry.clone();
         let league_ref = league_dropdown.clone();
         let status_dd_ref = status_dropdown.clone();
+        let range_mode_ref = range_mode_dropdown.clone();
+        let range_pct_ref = range_percent_entry.clone();
         let leagues_ref = Rc::clone(&leagues);
         let status_label_ref = status_label.clone();
         save_btn.connect_clicked(move |_| {
@@ -128,11 +150,24 @@ impl SettingsView {
                 .map(|l| l.id.clone())
                 .unwrap_or_default();
 
+            let range_percent = match range_pct_ref.text().trim().parse::<u8>() {
+                Ok(v) if (1..=100).contains(&v) => v,
+                _ => {
+                    status_label_ref.remove_css_class("poe2-settings-status-ok");
+                    status_label_ref.add_css_class("poe2-settings-status-err");
+                    status_label_ref.set_text("Roll Percent % must be a number between 1 and 100.");
+                    status_label_ref.set_visible(true);
+                    return;
+                }
+            };
+
             let update = SettingsUpdate {
                 hold_modifier: HoldModifier::from_index(modifier_ref.selected()),
                 trigger_key: trigger_ref.text().trim().to_string(),
                 league: selected_league,
                 trade_status: TradeStatus::from_index(status_dd_ref.selected()),
+                range_mode: RangeMode::from_index(range_mode_ref.selected()),
+                range_percent,
             };
 
             status_label_ref.remove_css_class("poe2-settings-status-ok");
@@ -158,6 +193,8 @@ impl SettingsView {
             trigger_key_entry,
             league_dropdown,
             status_dropdown,
+            range_mode_dropdown,
+            range_percent_entry,
             leagues,
             status_label,
         }
@@ -171,6 +208,7 @@ impl SettingsView {
         dropdown_is_open(&self.modifier_dropdown)
             || dropdown_is_open(&self.league_dropdown)
             || dropdown_is_open(&self.status_dropdown)
+            || dropdown_is_open(&self.range_mode_dropdown)
     }
 
     pub fn set_leagues(&self, fetched: Vec<LeagueInfo>, preferred_league_id: &str) {
@@ -199,6 +237,10 @@ impl SettingsView {
         self.trigger_key_entry.set_text(&config.hyprland.trigger_key);
         self.status_dropdown
             .set_selected(config.trade.status.index());
+        self.range_mode_dropdown
+            .set_selected(config.trade.default_range.index());
+        self.range_percent_entry
+            .set_text(&config.trade.default_range_percent.to_string());
 
         let leagues_guard = self.leagues.borrow();
         if !leagues_guard.is_empty() {

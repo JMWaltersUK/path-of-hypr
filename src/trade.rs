@@ -20,7 +20,7 @@ const POE_NINJA_EXCHANGE_URL: &str =
     "https://poe.ninja/poe2/api/economy/exchange/current/overview";
 const POE_NINJA_WEB_BASE_URL: &str = "https://poe.ninja/poe2/economy";
 const POE_NINJA_CACHE_TTL_SECS: u64 = 15 * 60;
-const POE_NINJA_EXTRA_TYPES: [&str; 10] = [
+const POE_NINJA_EXTRA_TYPES: [&str; 12] = [
     "Fragments",
     "Runes",
     "SoulCores",
@@ -31,6 +31,8 @@ const POE_NINJA_EXTRA_TYPES: [&str; 10] = [
     "Breach",
     "Abyss",
     "Idols",
+    "UncutGems",
+    "LineageSupportGems",
 ];
 const POECDN_ORIGIN: &str = "https://web.poecdn.com";
 const METADATA_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -333,6 +335,10 @@ impl FloatBounds {
 pub struct BaseSearchFilters {
     pub match_base: bool,
     pub non_unique_only: bool,
+    pub rarity_option: Option<&'static str>,
+    pub corrupted: Option<bool>,
+    pub mirrored: Option<bool>,
+    pub identified: Option<bool>,
     pub item_level: Option<NumericBounds>,
     pub required_level: Option<NumericBounds>,
     pub quality: Option<NumericBounds>,
@@ -356,6 +362,10 @@ impl Default for BaseSearchFilters {
         Self {
             match_base: true,
             non_unique_only: false,
+            rarity_option: None,
+            corrupted: None,
+            mirrored: None,
+            identified: None,
             item_level: None,
             required_level: None,
             quality: None,
@@ -386,6 +396,8 @@ pub struct TradeListing {
     pub item_icon: Option<String>,
     pub ilvl: Option<u32>,
     pub instant_buyout: bool,
+    pub whisper: Option<String>,
+    pub mods: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -502,6 +514,30 @@ impl NinjaLeagueCache {
             web_url: poe_ninja_item_url(league, &rec.overview_type, &rec.details_id),
         }
     }
+}
+
+pub fn ninja_reference_query(item: &ParsedItem) -> Option<(String, String)> {
+    if item.rarity == ItemRarity::Gem {
+        let base = item.base_type.trim();
+        if base.is_empty() {
+            return None;
+        }
+        if base.to_ascii_lowercase().starts_with("uncut ")
+            && let Some(lvl) = item.properties.gem_level
+        {
+            return Some((
+                format!("{}-{lvl}", static_icon_slug(base)),
+                format!("{base} (Level {lvl})"),
+            ));
+        }
+        return Some((static_icon_slug(base), base.to_string()));
+    }
+    if item.rarity == ItemRarity::Unique
+        && let Some(name) = item.name.as_deref().map(str::trim).filter(|n| !n.is_empty())
+    {
+        return Some((static_icon_slug(name), name.to_string()));
+    }
+    None
 }
 
 pub fn resolve_exchange_id(
@@ -691,6 +727,73 @@ impl TradeClient {
             currency_icons,
             currency_names,
         })
+    }
+
+    pub fn divine_values_for_league(&self, league: &str) -> HashMap<String, f64> {
+        let league_trimmed = league.trim();
+        if league_trimmed.is_empty() {
+            return HashMap::new();
+        }
+        let league_key = league_trimmed.to_ascii_lowercase();
+
+        let cache = {
+            let cached = self.ninja_cache.lock().ok().and_then(|guard| {
+                guard
+                    .get(&league_key)
+                    .filter(|c| c.is_fresh())
+                    .cloned()
+            });
+            if let Some(existing) = cached {
+                existing
+            } else {
+                let mut fresh = NinjaLeagueCache {
+                    fetched_at_unix_secs: unix_now_secs(),
+                    loaded_extra_types: false,
+                    primary_currency: "divine".to_string(),
+                    rates: HashMap::new(),
+                    by_id: HashMap::new(),
+                    by_name: HashMap::new(),
+                };
+                if let Err(err) =
+                    self.fetch_ninja_overview_into(league_trimmed, "Currency", &mut fresh)
+                {
+                    debug!(error = %err, league = %league_trimmed, "failed to load poe.ninja currency rates");
+                    return HashMap::new();
+                }
+                if let Ok(mut guard) = self.ninja_cache.lock() {
+                    guard.insert(league_key, fresh.clone());
+                }
+                fresh
+            }
+        };
+
+        let mut values = HashMap::new();
+        let primary = cache.primary_currency.to_ascii_lowercase();
+        let divine_scale = if primary == "divine" {
+            1.0
+        } else {
+            cache
+                .rates
+                .get("divine")
+                .copied()
+                .filter(|r| *r > 0.0)
+                .unwrap_or(1.0)
+        };
+
+        values.insert("divine".to_string(), 1.0);
+        for (cid, rate) in &cache.rates {
+            if *rate > 0.0 {
+                values.insert(cid.clone(), divine_scale / *rate);
+            }
+        }
+        for (id, rec) in &cache.by_id {
+            if rec.primary_value > 0.0 {
+                values
+                    .entry(id.clone())
+                    .or_insert(rec.primary_value * divine_scale);
+            }
+        }
+        values
     }
 
     pub fn lookup_ninja_currency(
@@ -978,6 +1081,18 @@ impl TradeClient {
                 } else {
                     entry.item.type_line
                 };
+                let mods: Vec<String> = entry
+                    .item
+                    .enchant_mods
+                    .into_iter()
+                    .chain(entry.item.implicit_mods)
+                    .chain(entry.item.rune_mods)
+                    .chain(entry.item.fractured_mods)
+                    .chain(entry.item.explicit_mods)
+                    .chain(entry.item.desecrated_mods)
+                    .map(|m| crate::parser::strip_bracket_markup(&m))
+                    .filter(|m| !m.is_empty())
+                    .collect();
                 listings.push(TradeListing {
                     price_amount: price.amount,
                     price_currency: price.currency,
@@ -987,6 +1102,8 @@ impl TradeClient {
                     item_icon: entry.item.icon,
                     ilvl: entry.item.ilvl,
                     instant_buyout,
+                    whisper: entry.listing.whisper.filter(|w| !w.trim().is_empty()),
+                    mods,
                 });
             }
         }
@@ -1323,7 +1440,7 @@ pub fn build_search_payload(
     }
 
     let mut type_filter_entries = serde_json::Map::new();
-    if base_filters.match_base || item.rarity == ItemRarity::Unique {
+    if base_filters.match_base || matches!(item.rarity, ItemRarity::Unique | ItemRarity::Gem) {
         if !item.base_type.is_empty() {
             query.insert("type".to_string(), json!(item.base_type));
         }
@@ -1333,7 +1450,9 @@ pub fn build_search_payload(
         query.insert("type".to_string(), json!(item.base_type));
     }
 
-    if base_filters.non_unique_only {
+    if let Some(rarity_opt) = base_filters.rarity_option {
+        type_filter_entries.insert("rarity".to_string(), json!({ "option": rarity_opt }));
+    } else if base_filters.non_unique_only {
         type_filter_entries.insert("rarity".to_string(), json!({ "option": "nonunique" }));
     }
     if let Some(bounds) = base_filters.item_level
@@ -1353,7 +1472,9 @@ pub fn build_search_payload(
     insert_u32_filter(&mut equip_entries, "es", base_filters.energy_shield);
     insert_u32_filter(&mut equip_entries, "block", base_filters.block_chance);
     insert_u32_filter(&mut equip_entries, "spirit", base_filters.spirit);
-    insert_u32_filter(&mut equip_entries, "rune_sockets", base_filters.sockets);
+    if item.rarity != ItemRarity::Gem {
+        insert_u32_filter(&mut equip_entries, "rune_sockets", base_filters.sockets);
+    }
     insert_f64_filter(&mut equip_entries, "pdps", base_filters.physical_dps);
     insert_f64_filter(&mut equip_entries, "edps", base_filters.elemental_dps);
     insert_f64_filter(&mut equip_entries, "dps", base_filters.total_dps);
@@ -1365,6 +1486,12 @@ pub fn build_search_payload(
 
     let mut misc_entries = serde_json::Map::new();
     insert_u32_filter(&mut misc_entries, "gem_level", base_filters.gem_level);
+    if item.rarity == ItemRarity::Gem {
+        insert_u32_filter(&mut misc_entries, "gem_sockets", base_filters.sockets);
+    }
+    insert_bool_option(&mut misc_entries, "corrupted", base_filters.corrupted);
+    insert_bool_option(&mut misc_entries, "mirrored", base_filters.mirrored);
+    insert_bool_option(&mut misc_entries, "identified", base_filters.identified);
 
     let mut map_entries = serde_json::Map::new();
     insert_u32_filter(&mut map_entries, "map_tier", base_filters.waystone_tier);
@@ -1466,6 +1593,19 @@ pub fn build_search_payload(
     )
 }
 
+fn insert_bool_option(
+    map: &mut serde_json::Map<String, Value>,
+    key: &str,
+    value: Option<bool>,
+) {
+    if let Some(flag) = value {
+        map.insert(
+            key.to_string(),
+            json!({ "option": if flag { "true" } else { "false" } }),
+        );
+    }
+}
+
 fn insert_u32_filter(
     map: &mut serde_json::Map<String, Value>,
     key: &str,
@@ -1520,6 +1660,7 @@ fn build_stat_index(groups: Vec<StatGroup>) -> StatIndex {
             "crafted" => Some(AffixKind::Crafted),
             "desecrated" => Some(AffixKind::Desecrated),
             "sanctum" => Some(AffixKind::Sanctum),
+            "pseudo" => Some(AffixKind::Pseudo),
             _ => None,
         };
 
@@ -1694,6 +1835,8 @@ struct FetchListing {
     hideout_token: Option<String>,
     #[serde(default)]
     method: Option<String>,
+    #[serde(default)]
+    whisper: Option<String>,
 }
 
 impl FetchListing {
@@ -1727,6 +1870,18 @@ struct FetchItem {
     type_line: String,
     icon: Option<String>,
     ilvl: Option<u32>,
+    #[serde(default)]
+    enchant_mods: Vec<String>,
+    #[serde(default)]
+    implicit_mods: Vec<String>,
+    #[serde(default)]
+    rune_mods: Vec<String>,
+    #[serde(default)]
+    fractured_mods: Vec<String>,
+    #[serde(default)]
+    explicit_mods: Vec<String>,
+    #[serde(default)]
+    desecrated_mods: Vec<String>,
 }
 
 #[cfg(test)]
@@ -2097,5 +2252,87 @@ mod tests {
 
         let long_text = "x".repeat(300);
         assert!(summarize_error_body(&long_text).len() <= 180);
+    }
+
+    #[test]
+    fn builds_gem_payload_with_gem_sockets_and_status_filters() {
+        let gem = parse_poe2_item(
+            "Item Class: Skill Gems\nRarity: Gem\nBlood Hunt\n--------\nLevel: 21\nQuality: +23%\nSockets: G G G G G\n--------\nCorrupted\n",
+        );
+        let base_filters = BaseSearchFilters {
+            match_base: false,
+            sockets: Some(NumericBounds {
+                min: Some(5),
+                max: None,
+            }),
+            gem_level: Some(NumericBounds {
+                min: Some(21),
+                max: None,
+            }),
+            corrupted: Some(true),
+            mirrored: Some(false),
+            identified: Some(false),
+            rarity_option: Some("unique"),
+            ..BaseSearchFilters::default()
+        };
+
+        let (payload, unmatched) = build_search_payload(
+            &gem,
+            &[],
+            &base_filters,
+            &StatIndex::default(),
+            TradeStatus::Available,
+        );
+        assert!(unmatched.is_empty());
+        assert_eq!(payload["query"]["type"], "Blood Hunt");
+        assert_eq!(
+            payload["query"]["filters"]["misc_filters"]["filters"]["gem_sockets"]["min"],
+            5
+        );
+        assert!(payload["query"]["filters"]["equipment_filters"].is_null());
+        assert_eq!(
+            payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            "true"
+        );
+        assert_eq!(
+            payload["query"]["filters"]["misc_filters"]["filters"]["mirrored"]["option"],
+            "false"
+        );
+        assert_eq!(
+            payload["query"]["filters"]["misc_filters"]["filters"]["identified"]["option"],
+            "false"
+        );
+        assert_eq!(
+            payload["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            "unique"
+        );
+    }
+
+    #[test]
+    fn maps_pseudo_group_and_resolves_ninja_reference_queries() {
+        let index = build_stat_index(vec![StatGroup {
+            id: "pseudo".to_string(),
+            entries: vec![StatEntry {
+                id: "pseudo.pseudo_total_elemental_resistance".to_string(),
+                text: "+#% total Elemental Resistance".to_string(),
+            }],
+        }]);
+        assert_eq!(
+            index
+                .lookup(AffixKind::Pseudo, "+#% total Elemental Resistance")
+                .map(|m| m.id),
+            Some("pseudo.pseudo_total_elemental_resistance")
+        );
+
+        let uncut = parse_poe2_item(
+            "Item Class: Uncut Skill Gems\nRarity: Gem\nUncut Skill Gem\n--------\nLevel: 19\n",
+        );
+        assert_eq!(
+            ninja_reference_query(&uncut),
+            Some((
+                "uncut-skill-gem-19".to_string(),
+                "Uncut Skill Gem (Level 19)".to_string()
+            ))
+        );
     }
 }

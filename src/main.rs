@@ -4,7 +4,11 @@ mod ipc;
 mod item_view;
 mod overlay;
 mod parser;
+mod pricing;
+mod pseudo;
+mod ranges;
 mod rate_limit;
+mod relative_time;
 mod settings;
 mod theme;
 mod toast;
@@ -31,7 +35,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
 use crate::clipboard::capture_item_text;
-use crate::config::{Config, TradeStatus};
+use crate::config::{Config, HoldModifier, TradeStatus};
 use crate::ipc::{
     HyprlandClient, WindowGuardOutcome, compute_overlay_dimensions, evaluate_window_guard,
     event_socket_path_from_env, format_hyprland_bind, is_workspace_change_event,
@@ -39,14 +43,15 @@ use crate::ipc::{
 };
 use crate::overlay::PriceOverlay;
 use crate::parser::{ItemRarity, ParsedItem, parse_poe2_item};
+use crate::pricing::{format_price_summary, summarize_prices};
 use crate::rate_limit::{RateLimiter, default_state_path};
 use crate::settings::SettingsUpdate;
 use crate::theme::load_css;
 use crate::toast::ToastOverlay;
 use crate::trade::{
-    AffixFilter, BaseSearchFilters, CachedTradeMetadata, StatIndex, TradeClient,
-    load_disk_icon_cache, load_metadata_cache, resolve_exchange_id, save_disk_icon_cache,
-    save_metadata_cache, static_icon_slug,
+    AffixFilter, BaseSearchFilters, CachedTradeMetadata, NinjaCurrencyResult, StatIndex,
+    TradeClient, load_disk_icon_cache, load_metadata_cache, ninja_reference_query,
+    resolve_exchange_id, save_disk_icon_cache, save_metadata_cache, static_icon_slug,
 };
 
 const LOG_FILE_NAME: &str = "path-of-hypr.log";
@@ -82,6 +87,7 @@ enum CliCommand {
 enum TriggerUiAction {
     ShowItem {
         item: ParsedItem,
+        window_address: String,
         width_px: i32,
         height_px: i32,
     },
@@ -227,6 +233,9 @@ fn apply_settings(
         candidate.trade.league = update.league;
     }
     candidate.trade.status = update.trade_status;
+    candidate.trade.default_range = update.range_mode;
+    candidate.trade.default_range_percent = update.range_percent;
+    let range_settings = candidate.trade.range_settings();
 
     candidate.save().map_err(|err| err.to_string())?;
 
@@ -273,6 +282,7 @@ fn apply_settings(
     UI_STATE.with(|cell| {
         if let Some(state) = cell.borrow().as_ref() {
             state.overlay.set_hold_modifier(hold_modifier);
+            state.overlay.set_range_settings(range_settings);
         }
     });
 
@@ -702,6 +712,15 @@ fn start_trade_search(
             match search_res {
                 Ok(result) => {
                     let icon_url = result.item_icon.clone();
+                    let listing_prices: Vec<(f64, String)> = result
+                        .listings
+                        .iter()
+                        .map(|l| (l.price_amount, l.price_currency.clone()))
+                        .collect();
+                    let divine_values = client.divine_values_for_league(&target_league);
+                    let price_summary = summarize_prices(&listing_prices, &divine_values)
+                        .map(|s| format_price_summary(&s));
+
                     let needed_currencies: HashSet<String> = result
                         .listings
                         .iter()
@@ -734,6 +753,7 @@ fn start_trade_search(
                                 state.overlay.show_trade_results(
                                     &result,
                                     &currency_icon_bytes,
+                                    price_summary.as_deref(),
                                     snapshot,
                                 );
                             }
@@ -793,6 +813,76 @@ fn start_trade_search(
         })
     {
         warn!(error = %err, "failed to spawn trade search thread");
+    }
+}
+
+fn format_ninja_reference_banner(result: &NinjaCurrencyResult) -> Option<String> {
+    if result.quotes.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = result
+        .quotes
+        .iter()
+        .take(2)
+        .map(|q| {
+            let short = match q.currency_id.as_str() {
+                "divine" => "div",
+                "exalted" => "ex",
+                "chaos" => "chaos",
+                other => other,
+            };
+            if q.unit_value >= 100.0 {
+                format!("~{} {short}", q.unit_value.round() as i64)
+            } else if q.unit_value >= 1.0 {
+                format!("~{:.1} {short}", q.unit_value)
+            } else {
+                format!("~{:.2} {short}", q.unit_value)
+            }
+        })
+        .collect();
+    if let Some(change) = result.change_7d_pct {
+        let sign = if change >= 0.0 { "+" } else { "" };
+        parts.push(format!("7d: {sign}{change:.1}%"));
+    }
+    Some(format!("poe.ninja: {}", parts.join(" | ")))
+}
+
+fn spawn_ninja_reference_fetch(state: &DaemonState, item: &ParsedItem, expected_key: String) {
+    let Some((want_id, display_name)) = ninja_reference_query(item) else {
+        return;
+    };
+    let league = state
+        .config
+        .read()
+        .map(|cfg| cfg.trade.league.clone())
+        .unwrap_or_default();
+    if league.trim().is_empty() {
+        return;
+    }
+    let client = Arc::clone(&state.trade_client);
+    if let Err(err) = thread::Builder::new()
+        .name("poe2-ninja-ref".to_string())
+        .spawn(move || {
+            let Ok(Some(result)) =
+                client.lookup_ninja_currency(&league, &want_id, &display_name, false)
+            else {
+                return;
+            };
+            let Some(banner) = format_ninja_reference_banner(&result) else {
+                return;
+            };
+            glib::MainContext::default().invoke(move || {
+                UI_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow().as_ref()
+                        && state.active_icon_key.borrow().as_deref() == Some(expected_key.as_str())
+                    {
+                        state.overlay.set_ninja_reference(&banner);
+                    }
+                });
+            });
+        })
+    {
+        debug!(error = %err, "failed to spawn poe.ninja reference thread");
     }
 }
 
@@ -888,6 +978,26 @@ fn ensure_daemon_initialized(app: &Application, initial_config: &Config) {
             },
         );
 
+        let release_config = Arc::clone(&shared_config);
+        let on_hide_release_modifier = Rc::new(move |modifier: HoldModifier, addr: String| {
+            let hypr_cfg = match release_config.read() {
+                Ok(cfg) => cfg.hyprland.clone(),
+                Err(_) => return,
+            };
+            if let Err(err) = thread::Builder::new()
+                .name("poe2-release-mod".to_string())
+                .spawn(move || {
+                    if let Ok(client) = HyprlandClient::from_env(&hypr_cfg)
+                        && let Err(err) = client.release_modifier(modifier, &addr)
+                    {
+                        debug!(error = %err, "failed to release hold modifier in target window");
+                    }
+                })
+            {
+                debug!(error = %err, "failed to spawn modifier release thread");
+            }
+        });
+
         let overlay = PriceOverlay::new(
             app,
             initial_config,
@@ -896,9 +1006,26 @@ fn ensure_daemon_initialized(app: &Application, initial_config: &Config) {
             on_save_settings,
             on_search,
             on_currency_lookup,
+            on_hide_release_modifier,
         );
         let toast = ToastOverlay::new(app, initial_config);
         let hold_guard = app.hold();
+
+        // Keep ~/.config/hypr/config/path-of-hypr.lua in sync if the user edited config.toml manually.
+        match update_hyprland_lua_bind(
+            initial_config.overlay.hold_modifier,
+            &initial_config.hyprland.trigger_key,
+        ) {
+            Ok(true) => {
+                if let Ok(client) = HyprlandClient::from_env(&initial_config.hyprland)
+                    && let Err(err) = client.reload()
+                {
+                    warn!(error = %err, "failed to reload Hyprland after syncing trigger bind");
+                }
+            }
+            Ok(false) => {}
+            Err(err) => warn!(error = %err, "failed to sync Hyprland Lua trigger bind on startup"),
+        }
 
         spawn_metadata_loader(
             Arc::clone(&trade_client),
@@ -1022,12 +1149,13 @@ fn run_trigger_worker(config: Config, in_flight: Arc<AtomicBool>) {
             match capture_item_text(&ipc, &window.address, &config.clipboard) {
                 Ok(text) => TriggerUiAction::ShowItem {
                     item: parse_poe2_item(&text),
+                    window_address: window.address,
                     width_px,
                     height_px,
                 },
                 Err(err) => {
                     warn!(error = %err, "item clipboard capture failed");
-                    TriggerUiAction::ShowToast(config.toast.capture_failed_message.clone())
+                    TriggerUiAction::ShowToast(config.resolve_capture_failed_message())
                 }
             }
         }
@@ -1042,9 +1170,11 @@ fn run_trigger_worker(config: Config, in_flight: Arc<AtomicBool>) {
             match ui_action {
                 TriggerUiAction::ShowItem {
                     item,
+                    window_address,
                     width_px,
                     height_px,
                 } => {
+                    state.overlay.set_target_window_address(window_address);
                     let snapshot = state.rate_limiter.snapshot();
                     let icon_key = item.icon_cache_key();
                     *state.active_icon_key.borrow_mut() = Some(icon_key.clone());
@@ -1091,6 +1221,8 @@ fn run_trigger_worker(config: Config, in_flight: Arc<AtomicBool>) {
                         state
                             .overlay
                             .show_item(item.clone(), width_px, height_px, snapshot);
+
+                        spawn_ninja_reference_fetch(state, &item, icon_key.clone());
 
                         if let Some(bytes) = cached_icon {
                             state.overlay.set_item_icon(&bytes);

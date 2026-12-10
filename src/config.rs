@@ -114,6 +114,16 @@ impl HoldModifier {
             Self::None => None,
         }
     }
+
+    pub fn display_label(self) -> Option<&'static str> {
+        match self {
+            Self::Ctrl => Some("Ctrl"),
+            Self::Alt => Some("Alt"),
+            Self::Shift => Some("Shift"),
+            Self::Super => Some("Super"),
+            Self::None => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -195,6 +205,46 @@ impl TradeStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RangeMode {
+    #[default]
+    Tier,
+    Percent,
+    MinOnly,
+    Exact,
+}
+
+impl RangeMode {
+    pub const ALL: [Self; 4] = [Self::Tier, Self::Percent, Self::MinOnly, Self::Exact];
+
+    pub const LABELS: [&'static str; 4] = [
+        "Tier range",
+        "Percent of roll (min only)",
+        "Tier minimum (min only)",
+        "Exact roll",
+    ];
+
+    pub fn index(self) -> u32 {
+        match self {
+            Self::Tier => 0,
+            Self::Percent => 1,
+            Self::MinOnly => 2,
+            Self::Exact => 3,
+        }
+    }
+
+    pub fn from_index(index: u32) -> Self {
+        Self::ALL.get(index as usize).copied().unwrap_or(Self::Tier)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeSettings {
+    pub mode: RangeMode,
+    pub percent: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TradeConfig {
@@ -203,6 +253,17 @@ pub struct TradeConfig {
     pub request_timeout_ms: u64,
     pub max_listings: usize,
     pub status: TradeStatus,
+    pub default_range: RangeMode,
+    pub default_range_percent: u8,
+}
+
+impl TradeConfig {
+    pub fn range_settings(&self) -> RangeSettings {
+        RangeSettings {
+            mode: self.default_range,
+            percent: self.default_range_percent,
+        }
+    }
 }
 
 impl Default for ApplicationConfig {
@@ -262,7 +323,9 @@ impl Default for ToastConfig {
             width: 420,
             top_margin_px: 48,
             duration_ms: 2600,
-            capture_failed_message: "No Path of Exile 2 item copied. Hover over an item and press Ctrl+D again.".to_string(),
+            capture_failed_message:
+                "No Path of Exile 2 item copied. Hover over an item and press {hotkey} again."
+                    .to_string(),
         }
     }
 }
@@ -275,11 +338,35 @@ impl Default for TradeConfig {
             request_timeout_ms: 10_000,
             max_listings: 10,
             status: TradeStatus::Available,
+            default_range: RangeMode::Tier,
+            default_range_percent: 90,
         }
     }
 }
 
 impl Config {
+    pub fn format_trigger_hotkey(&self) -> String {
+        let key = self.hyprland.trigger_key.trim();
+        match self.overlay.hold_modifier.display_label() {
+            Some(mod_label) => format!("{mod_label}+{key}"),
+            None => key.to_string(),
+        }
+    }
+
+    pub fn resolve_capture_failed_message(&self) -> String {
+        let hotkey = self.format_trigger_hotkey();
+        let raw = self.toast.capture_failed_message.trim();
+        let is_legacy_default = raw.is_empty()
+            || raw == "No Path of Exile 2 item copied. Hover over an item and press Ctrl+H again."
+            || raw == "No Path of Exile 2 item copied. Hover over an item and press Ctrl+D again.";
+        if is_legacy_default {
+            return format!(
+                "No Path of Exile 2 item copied. Hover over an item and press {hotkey} again."
+            );
+        }
+        raw.replace("{hotkey}", &hotkey)
+    }
+
     pub fn default_path() -> Option<PathBuf> {
         if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             return Some(
@@ -481,6 +568,12 @@ impl Config {
                 reason: "must be between 1 and 10".to_string(),
             });
         }
+        if !(1..=100).contains(&self.trade.default_range_percent) {
+            return Err(ConfigError::InvalidValue {
+                field: "trade.default_range_percent",
+                reason: "must be between 1 and 100".to_string(),
+            });
+        }
         if self.trade.user_agent.trim().is_empty() {
             return Err(ConfigError::InvalidValue {
                 field: "trade.user_agent",
@@ -563,5 +656,26 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn resolves_capture_failed_message_with_active_hotkey() {
+        let mut cfg = Config::default();
+        cfg.overlay.hold_modifier = HoldModifier::Alt;
+        cfg.hyprland.trigger_key = "D".to_string();
+        assert_eq!(
+            cfg.resolve_capture_failed_message(),
+            "No Path of Exile 2 item copied. Hover over an item and press Alt+D again."
+        );
+
+        cfg.toast.capture_failed_message =
+            "No Path of Exile 2 item copied. Hover over an item and press Ctrl+H again."
+                .to_string();
+        cfg.overlay.hold_modifier = HoldModifier::Ctrl;
+        cfg.hyprland.trigger_key = "F".to_string();
+        assert_eq!(
+            cfg.resolve_capture_failed_message(),
+            "No Path of Exile 2 item copied. Hover over an item and press Ctrl+F again."
+        );
     }
 }
