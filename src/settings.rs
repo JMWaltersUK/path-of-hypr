@@ -60,7 +60,7 @@ impl SettingsView {
 
         let trigger_key_entry = Entry::builder()
             .text(&config.hyprland.trigger_key)
-            .placeholder_text("H")
+            .placeholder_text("D")
             .hexpand(true)
             .halign(Align::Fill)
             .build();

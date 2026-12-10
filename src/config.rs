@@ -223,7 +223,7 @@ impl Default for HyprlandConfig {
                 "pathofexile".to_string(),
             ],
             socket_timeout_ms: 500,
-            trigger_key: "H".to_string(),
+            trigger_key: "D".to_string(),
         }
     }
 }
@@ -262,7 +262,7 @@ impl Default for ToastConfig {
             width: 420,
             top_margin_px: 48,
             duration_ms: 2600,
-            capture_failed_message: "No Path of Exile 2 item copied. Hover over an item and press Ctrl+H again.".to_string(),
+            capture_failed_message: "No Path of Exile 2 item copied. Hover over an item and press Ctrl+D again.".to_string(),
         }
     }
 }

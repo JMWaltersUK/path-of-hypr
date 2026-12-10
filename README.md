@@ -58,7 +58,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd(bin .. " --daemon")
 end)
 
-hl.bind("CTRL + H", hl.dsp.exec_cmd(bin .. " --trigger"))
+hl.bind("CTRL + D", hl.dsp.exec_cmd(bin .. " --trigger"))
 
 hl.layer_rule({
     match = { namespace = "^path-of-hypr$" },
