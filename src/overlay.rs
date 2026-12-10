@@ -16,7 +16,9 @@ use crate::item_view::ItemView;
 use crate::parser::ParsedItem;
 use crate::rate_limit::{RateLimitSnapshot, RateLimitZone, RateLimiter};
 use crate::settings::{SettingsUpdate, SettingsView};
-use crate::trade::{AffixFilter, BaseSearchFilters, LeagueInfo, TradeSearchResult};
+use crate::trade::{
+    AffixFilter, BaseSearchFilters, ExchangeSearchResult, LeagueInfo, TradeSearchResult,
+};
 
 const SETTINGS_TITLE_TEXT: &str = "Settings";
 const PAGE_ITEM: &str = "item";
@@ -49,6 +51,7 @@ impl PriceOverlay {
         load_current_config: Rc<dyn Fn() -> Option<Config>>,
         on_save_settings: Rc<dyn Fn(SettingsUpdate) -> Result<String, String>>,
         on_search: Rc<dyn Fn(ParsedItem, Vec<AffixFilter>, BaseSearchFilters)>,
+        on_exchange_search: Rc<dyn Fn(String, String, u32)>,
     ) -> Self {
         let deadzone_px = config.overlay.deadzone_px.max(config.overlay.margin_px).max(0);
 
@@ -159,7 +162,7 @@ impl PriceOverlay {
             .vexpand(true)
             .build();
 
-        let item_view = Rc::new(ItemView::new(on_search));
+        let item_view = Rc::new(ItemView::new(on_search, on_exchange_search));
         let current_item_title = Rc::new(RefCell::new(default_title.clone()));
 
         let stack_back = stack.clone();
@@ -241,10 +244,11 @@ impl PriceOverlay {
         let deadzone_motion = EventControllerMotion::new();
         let hide_leave = hide_ctx.clone();
         let settings_view_leave = Rc::clone(&settings_view);
+        let item_view_leave = Rc::clone(&item_view);
         let window_weak_leave = window.downgrade();
         deadzone_motion.connect_leave(move |_controller| {
-            // Ignore leave events triggered by opening a Settings dropdown popover.
-            if settings_view_leave.has_open_dropdown() {
+            // Ignore leave events triggered by opening a Settings or Currency dropdown popover.
+            if settings_view_leave.has_open_dropdown() || item_view_leave.has_open_dropdown() {
                 return;
             }
             if hide_leave.mouse_inside.get()
@@ -347,6 +351,65 @@ impl PriceOverlay {
         if self.window.is_visible() {
             self.hide_ctx.hide(&self.window);
         }
+    }
+
+    pub fn show_currency_item(
+        &self,
+        item: ParsedItem,
+        want_id: String,
+        width_px: i32,
+        height_px: i32,
+        rate_snapshot: RateLimitSnapshot,
+    ) {
+        self.card.set_width_request(width_px);
+        self.card.set_height_request(height_px);
+        self.window.set_default_size(
+            width_px + self.deadzone_px * 2,
+            height_px + self.deadzone_px * 2,
+        );
+
+        let title = item.display_title();
+        let resolved_title = if title.is_empty() {
+            self.default_title.clone()
+        } else {
+            title
+        };
+        *self.current_item_title.borrow_mut() = resolved_title.clone();
+        self.item_view.load_currency_item(item, want_id);
+        apply_rate_bar(
+            &self.rate_bar,
+            &self.rate_bar_text,
+            &self.rate_label,
+            rate_snapshot,
+        );
+
+        self.stack.set_visible_child_name(PAGE_ITEM);
+        self.title_label.set_text(&resolved_title);
+        self.settings_btn.set_visible(true);
+
+        self.window.set_keyboard_mode(KeyboardMode::Exclusive);
+        if !self.window.is_visible() {
+            self.mouse_inside.set(false);
+            self.window.set_visible(true);
+            self.window.present();
+        }
+    }
+
+    pub fn show_exchange_results(
+        &self,
+        result: &ExchangeSearchResult,
+        stack_size: u32,
+        currency_icons: &HashMap<String, Vec<u8>>,
+        rate_snapshot: RateLimitSnapshot,
+    ) {
+        self.item_view
+            .show_exchange_results(result, stack_size, currency_icons);
+        apply_rate_bar(
+            &self.rate_bar,
+            &self.rate_bar_text,
+            &self.rate_label,
+            rate_snapshot,
+        );
     }
 
     pub fn show_item(

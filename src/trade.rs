@@ -16,6 +16,7 @@ use crate::rate_limit::{POLICY_FETCH, POLICY_SEARCH, RateLimiter};
 
 const TRADE2_BASE_URL: &str = "https://www.pathofexile.com/api/trade2";
 const TRADE2_WEB_BASE_URL: &str = "https://www.pathofexile.com/trade2/search/poe2";
+const TRADE2_EXCHANGE_WEB_BASE_URL: &str = "https://www.pathofexile.com/trade2/exchange/poe2";
 const POECDN_ORIGIN: &str = "https://web.poecdn.com";
 const METADATA_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 const METADATA_CACHE_FILE: &str = "trade2_metadata.json";
@@ -52,6 +53,8 @@ pub struct CachedTradeMetadata {
     pub leagues: Vec<LeagueInfo>,
     pub stat_groups: Vec<CachedStatGroup>,
     pub currency_icons: HashMap<String, String>,
+    #[serde(default)]
+    pub currency_names: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +74,7 @@ impl CachedTradeMetadata {
         let now = unix_now_secs();
         !self.leagues.is_empty()
             && !self.stat_groups.is_empty()
+            && !self.currency_names.is_empty()
             && now.saturating_sub(self.fetched_at_unix_secs) < METADATA_CACHE_TTL_SECS
     }
 
@@ -376,6 +380,60 @@ pub struct TradeSearchResult {
     pub unmatched_filters: usize,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExchangeOffer {
+    pub unit_price: f64,
+    pub pay_amount: f64,
+    pub pay_currency: String,
+    pub receive_amount: f64,
+    pub receive_currency: String,
+    pub stock: u32,
+    pub seller: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExchangeSearchResult {
+    pub total: u64,
+    pub query_id: String,
+    pub league: String,
+    pub want_id: String,
+    pub have_id: String,
+    pub median_unit_price: Option<f64>,
+    pub offers: Vec<ExchangeOffer>,
+}
+
+pub fn resolve_exchange_id(
+    item: &ParsedItem,
+    currency_names: &HashMap<String, String>,
+    currency_icons: &HashMap<String, String>,
+) -> Option<String> {
+    let eligible = item.rarity == ItemRarity::Currency
+        || (item.affixes.is_empty()
+            && item.item_level.is_none()
+            && matches!(item.rarity, ItemRarity::Normal | ItemRarity::Other));
+    if !eligible {
+        return None;
+    }
+
+    let key = item.base_type.trim().to_ascii_lowercase();
+    if let Some(id) = currency_names.get(&key) {
+        return Some(id.clone());
+    }
+
+    let slug = static_icon_slug(&item.base_type);
+    if currency_icons.contains_key(&slug) {
+        return Some(slug);
+    }
+
+    if let Some(short) = slug.strip_suffix("-orb")
+        && currency_icons.contains_key(short)
+    {
+        return Some(short.to_string());
+    }
+
+    None
+}
+
 pub struct TradeClient {
     agent: ureq::Agent,
     limiter: Arc<RateLimiter>,
@@ -483,7 +541,9 @@ impl TradeClient {
             .collect())
     }
 
-    pub fn fetch_currency_icons(&self) -> Result<HashMap<String, String>, TradeError> {
+    pub fn fetch_static_data(
+        &self,
+    ) -> Result<(HashMap<String, String>, HashMap<String, String>), TradeError> {
         let url = format!("{TRADE2_BASE_URL}/data/static");
         let mut response = self
             .agent
@@ -510,7 +570,7 @@ impl TradeClient {
             .read_json()
             .map_err(|err| TradeError::Json(err.to_string()))?;
 
-        Ok(build_currency_icon_map(payload.result))
+        Ok(build_static_maps(payload.result))
     }
 
     pub fn fetch_all_metadata(&self) -> Result<CachedTradeMetadata, TradeError> {
@@ -518,13 +578,114 @@ impl TradeClient {
         std::thread::sleep(Duration::from_millis(250));
         let stat_groups = self.fetch_stats_raw()?;
         std::thread::sleep(Duration::from_millis(250));
-        let currency_icons = self.fetch_currency_icons()?;
+        let (currency_icons, currency_names) = self.fetch_static_data()?;
 
         Ok(CachedTradeMetadata {
             fetched_at_unix_secs: unix_now_secs(),
             leagues,
             stat_groups,
             currency_icons,
+            currency_names,
+        })
+    }
+
+    pub fn exchange_search(
+        &self,
+        league: &str,
+        want_id: &str,
+        have_id: &str,
+        status: TradeStatus,
+        max_listings: usize,
+    ) -> Result<ExchangeSearchResult, TradeError> {
+        let league_trimmed = league.trim();
+        if league_trimmed.is_empty() {
+            return Err(TradeError::MissingLeague);
+        }
+
+        self.acquire_slot(POLICY_SEARCH)?;
+
+        let payload = json!({
+            "query": {
+                "status": { "option": status.api_option() },
+                "have": [have_id],
+                "want": [want_id],
+            },
+            "sort": { "have": "asc" },
+            "engine": "new"
+        });
+        let url = format!(
+            "{TRADE2_BASE_URL}/exchange/poe2/{}",
+            encode_url_segment(league_trimmed)
+        );
+        info!(
+            league = %league_trimmed,
+            want = %want_id,
+            have = %have_id,
+            status = %status.api_option(),
+            "submitting PoE 2 bulk exchange search"
+        );
+
+        let mut resp = self
+            .agent
+            .post(&url)
+            .send_json(&payload)
+            .map_err(|err| TradeError::Http(err.to_string()))?;
+        self.sync_rate_headers(&resp, POLICY_SEARCH);
+
+        let resp_status = resp.status().as_u16();
+        if resp_status == 429 {
+            return Err(TradeError::RateLimited {
+                wait_secs: parse_retry_after(&resp).unwrap_or(10),
+            });
+        }
+        if resp_status != 200 {
+            return Err(TradeError::ApiStatus {
+                status: resp_status,
+                message: read_error_body(&mut resp),
+            });
+        }
+
+        let body: ExchangeResponse = resp
+            .body_mut()
+            .read_json()
+            .map_err(|err| TradeError::Json(err.to_string()))?;
+
+        let mut offers = Vec::new();
+        for entry in body.result.into_values() {
+            let seller = entry.listing.account.name;
+            for offer in entry.listing.offers {
+                if offer.item.amount <= 0.0 {
+                    continue;
+                }
+                let unit_price = offer.exchange.amount / offer.item.amount;
+                offers.push(ExchangeOffer {
+                    unit_price,
+                    pay_amount: offer.exchange.amount,
+                    pay_currency: offer.exchange.currency,
+                    receive_amount: offer.item.amount,
+                    receive_currency: offer.item.currency,
+                    stock: offer.item.stock,
+                    seller: seller.clone(),
+                });
+            }
+        }
+
+        offers.sort_by(|a, b| a.unit_price.total_cmp(&b.unit_price));
+        let limit = max_listings.clamp(1, 20);
+        offers.truncate(limit);
+
+        let median_unit_price = compute_median(
+            &offers.iter().map(|o| o.unit_price).collect::<Vec<_>>(),
+        );
+
+        Ok(ExchangeSearchResult {
+            total: body.total,
+            query_id: body.id,
+            league: league_trimmed.to_string(),
+            want_id: want_id.to_string(),
+            have_id: have_id.to_string(),
+            median_unit_price,
+            offers,
         })
     }
 
@@ -846,6 +1007,26 @@ pub fn trade_website_url(league: &str, query_id: &str) -> String {
     )
 }
 
+pub fn exchange_website_url(league: &str, query_id: &str) -> String {
+    format!(
+        "{TRADE2_EXCHANGE_WEB_BASE_URL}/{}/{}",
+        encode_url_segment(league.trim()),
+        encode_url_segment(query_id.trim())
+    )
+}
+
+fn compute_median(sorted_values: &[f64]) -> Option<f64> {
+    if sorted_values.is_empty() {
+        return None;
+    }
+    let mid = sorted_values.len() / 2;
+    if sorted_values.len() % 2 == 1 {
+        Some(sorted_values[mid])
+    } else {
+        Some((sorted_values[mid - 1] + sorted_values[mid]) * 0.5)
+    }
+}
+
 pub fn encode_url_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {
@@ -1141,16 +1322,26 @@ pub fn resolve_poecdn_url(image_path: &str) -> Option<String> {
     }
 }
 
-fn build_currency_icon_map(groups: Vec<StaticGroup>) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+fn build_static_maps(
+    groups: Vec<StaticGroup>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut icons = HashMap::new();
+    let mut names = HashMap::new();
     for group in groups {
         for entry in group.entries {
+            let id_lower = entry.id.to_ascii_lowercase();
             if let Some(image) = entry.image.as_deref().and_then(resolve_poecdn_url) {
-                map.entry(entry.id.to_ascii_lowercase()).or_insert(image);
+                icons.entry(id_lower.clone()).or_insert(image);
+            }
+            if let Some(text) = entry.text {
+                let text_key = text.trim().to_ascii_lowercase();
+                if !text_key.is_empty() {
+                    names.entry(text_key).or_insert(id_lower);
+                }
             }
         }
     }
-    map
+    (icons, names)
 }
 
 #[derive(Deserialize)]
@@ -1168,7 +1359,50 @@ struct StaticGroup {
 #[derive(Deserialize)]
 struct StaticEntry {
     id: String,
+    text: Option<String>,
     image: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ExchangeResponse {
+    id: String,
+    #[serde(default)]
+    total: u64,
+    #[serde(default)]
+    result: HashMap<String, ExchangeEntry>,
+}
+
+#[derive(Deserialize)]
+struct ExchangeEntry {
+    listing: ExchangeListing,
+}
+
+#[derive(Deserialize)]
+struct ExchangeListing {
+    #[serde(default)]
+    account: FetchAccount,
+    #[serde(default)]
+    offers: Vec<ExchangeOfferRaw>,
+}
+
+#[derive(Deserialize)]
+struct ExchangeOfferRaw {
+    exchange: ExchangeSide,
+    item: ExchangeItemSide,
+}
+
+#[derive(Deserialize)]
+struct ExchangeSide {
+    currency: String,
+    amount: f64,
+}
+
+#[derive(Deserialize)]
+struct ExchangeItemSide {
+    currency: String,
+    amount: f64,
+    #[serde(default)]
+    stock: u32,
 }
 
 #[derive(Deserialize)]
@@ -1569,5 +1803,27 @@ mod tests {
             payload["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"],
             300
         );
+    }
+
+    #[test]
+    fn resolves_currency_exchange_ids_and_builds_exchange_url() {
+        let mut names = HashMap::new();
+        names.insert("divine orb".to_string(), "divine".to_string());
+        let mut icons = HashMap::new();
+        icons.insert("divine".to_string(), "https://web.poecdn.com/div.png".to_string());
+
+        let item = parse_poe2_item(
+            "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 5/20\n",
+        );
+        assert_eq!(
+            resolve_exchange_id(&item, &names, &icons).as_deref(),
+            Some("divine")
+        );
+        assert_eq!(
+            exchange_website_url("Dawn of the Hunt", "AbCd1234"),
+            "https://www.pathofexile.com/trade2/exchange/poe2/Dawn%20of%20the%20Hunt/AbCd1234"
+        );
+        assert_eq!(compute_median(&[50.0, 55.0, 300.0]), Some(55.0));
+        assert_eq!(compute_median(&[50.0, 60.0]), Some(55.0));
     }
 }

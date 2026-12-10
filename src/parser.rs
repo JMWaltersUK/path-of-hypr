@@ -69,6 +69,7 @@ pub struct ParsedItem {
     pub base_type: String,
     pub item_level: Option<u32>,
     pub required_level: Option<u32>,
+    pub stack_size: Option<u32>,
     pub properties: ItemProperties,
     pub corrupted: bool,
     pub mirrored: bool,
@@ -116,6 +117,7 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
     let mut base_type = String::new();
     let mut item_level: Option<u32> = None;
     let mut required_level: Option<u32> = None;
+    let mut stack_size: Option<u32> = None;
     let mut properties = ItemProperties::default();
     let mut phys_avg_dmg: Option<f64> = None;
     let mut ele_avg_dmg: Option<f64> = None;
@@ -214,6 +216,16 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
             required_level = Some(req_lvl);
             continue;
         }
+        if let Some(stack) = section
+            .iter()
+            .find_map(|line| line.strip_prefix("Stack Size:").and_then(parse_leading_u32))
+        {
+            stack_size = Some(stack);
+            continue;
+        }
+        if rarity == ItemRarity::Currency {
+            continue;
+        }
         if is_non_affix_section(section) {
             parse_item_properties(
                 section,
@@ -255,6 +267,7 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
         base_type,
         item_level,
         required_level,
+        stack_size,
         properties,
         corrupted,
         mirrored,
@@ -1055,5 +1068,25 @@ Item Level: 67
         assert_eq!(parsed.affixes[0].slot, AffixSlot::Suffix);
         assert_eq!(parsed.affixes[1].kind, AffixKind::Desecrated);
         assert_eq!(parsed.affixes[1].slot, AffixSlot::Prefix);
+    }
+
+    #[test]
+    fn parses_currency_stack_size_without_description_as_affix() {
+        let sample = "\
+Item Class: Stackable Currency
+Rarity: Currency
+Divine Orb
+--------
+Stack Size: 10/20
+--------
+Randomises the numeric values of modifiers on an item
+--------
+Right click this item then left click a magic, rare or unique item to apply it.
+";
+        let parsed = parse_poe2_item(sample);
+        assert_eq!(parsed.rarity, ItemRarity::Currency);
+        assert_eq!(parsed.base_type, "Divine Orb");
+        assert_eq!(parsed.stack_size, Some(10));
+        assert!(parsed.affixes.is_empty());
     }
 }
