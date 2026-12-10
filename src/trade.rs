@@ -1552,7 +1552,7 @@ pub fn build_search_payload(
         query.insert("filters".to_string(), Value::Object(query_filters));
     }
 
-    let mut stat_filters = Vec::new();
+    let mut merged_filters: Vec<(String, Option<f64>, Option<f64>)> = Vec::new();
     let mut unmatched_templates = Vec::new();
 
     for filter in filters {
@@ -1582,20 +1582,43 @@ pub fn build_search_payload(
             "matched affix to PoE 2 trade stat"
         );
 
-        let mut value_obj = serde_json::Map::new();
-        if let Some(min) = api_min {
-            value_obj.insert("min".to_string(), json!(min));
+        // Trade 2 indexes identical stat IDs on an item as a single summed value (e.g. prefix + suffix
+        // Rarity or hybrid Armour/Life), so duplicate checked stat IDs must sum their bounds.
+        if let Some((_, existing_min, existing_max)) =
+            merged_filters.iter_mut().find(|(id, _, _)| id == matched.id)
+        {
+            *existing_min = match (*existing_min, api_min) {
+                (Some(a), Some(b)) => Some(a + b),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            *existing_max = match (*existing_max, api_max) {
+                (Some(a), Some(b)) => Some(a + b),
+                _ => None,
+            };
+        } else {
+            merged_filters.push((matched.id.to_string(), api_min, api_max));
         }
-        if let Some(max) = api_max {
-            value_obj.insert("max".to_string(), json!(max));
-        }
-
-        stat_filters.push(json!({
-            "id": matched.id,
-            "value": Value::Object(value_obj),
-            "disabled": false
-        }));
     }
+
+    let stat_filters: Vec<Value> = merged_filters
+        .into_iter()
+        .map(|(id, api_min, api_max)| {
+            let mut value_obj = serde_json::Map::new();
+            if let Some(min) = api_min {
+                value_obj.insert("min".to_string(), json!(min));
+            }
+            if let Some(max) = api_max {
+                value_obj.insert("max".to_string(), json!(max));
+            }
+            json!({
+                "id": id,
+                "value": Value::Object(value_obj),
+                "disabled": false
+            })
+        })
+        .collect();
 
     query.insert(
         "stats".to_string(),
@@ -2377,5 +2400,49 @@ mod tests {
         }"#;
         let parsed: FetchResponse = serde_json::from_str(raw).expect("parse tolerant fetch");
         assert_eq!(parsed.result.len(), 1);
+    }
+
+    #[test]
+    fn sums_bounds_when_multiple_checked_affixes_resolve_to_same_stat_id() {
+        let item = parse_poe2_item(
+            "Item Class: Rings\nRarity: Rare\nBrood Twirl\nRuby Ring\n--------\n21(20-24)% increased Rarity of Items found\n19(19-23)% increased Rarity of Items found\n",
+        );
+        let mut index = StatIndex::default();
+        index.insert(
+            Some(AffixKind::Explicit),
+            "#% increased Rarity of Items found",
+            "explicit.stat_3917489142",
+        );
+
+        let filters = vec![
+            AffixFilter {
+                kind: AffixKind::Explicit,
+                stat_template: "#% increased Rarity of Items found".to_string(),
+                min: Some(20.0),
+                max: Some(24.0),
+            },
+            AffixFilter {
+                kind: AffixKind::Explicit,
+                stat_template: "#% increased Rarity of Items found".to_string(),
+                min: Some(19.0),
+                max: Some(23.0),
+            },
+        ];
+
+        let (payload, unmatched) = build_search_payload(
+            &item,
+            &filters,
+            &BaseSearchFilters::default(),
+            &index,
+            TradeStatus::Available,
+        );
+        assert!(unmatched.is_empty());
+        let stat_filters = payload["query"]["stats"][0]["filters"]
+            .as_array()
+            .expect("filters array");
+        assert_eq!(stat_filters.len(), 1);
+        assert_eq!(stat_filters[0]["id"], "explicit.stat_3917489142");
+        assert_eq!(stat_filters[0]["value"]["min"], 39.0);
+        assert_eq!(stat_filters[0]["value"]["max"], 47.0);
     }
 }
