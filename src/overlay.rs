@@ -25,6 +25,7 @@ const PAGE_SETTINGS: &str = "settings";
 pub struct PriceOverlay {
     window: ApplicationWindow,
     card: GtkBox,
+    deadzone_px: i32,
     title_label: Label,
     default_title: String,
     current_item_title: Rc<RefCell<String>>,
@@ -49,12 +50,14 @@ impl PriceOverlay {
         on_save_settings: Rc<dyn Fn(SettingsUpdate) -> Result<String, String>>,
         on_search: Rc<dyn Fn(ParsedItem, Vec<AffixFilter>, BaseSearchFilters)>,
     ) -> Self {
+        let deadzone_px = config.overlay.deadzone_px.max(config.overlay.margin_px).max(0);
+
         let window = ApplicationWindow::builder()
             .application(app)
             .decorated(false)
             .resizable(false)
-            .default_width(config.overlay.fallback_width)
-            .default_height(config.overlay.fallback_height)
+            .default_width(config.overlay.fallback_width + deadzone_px * 2)
+            .default_height(config.overlay.fallback_height + deadzone_px * 2)
             .build();
 
         window.add_css_class("poe2-overlay-window");
@@ -63,15 +66,19 @@ impl PriceOverlay {
         window.set_layer(Layer::Overlay);
         window.set_keyboard_mode(KeyboardMode::None);
 
+        let deadzone_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .build();
+
         let card = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(4)
             .width_request(config.overlay.fallback_width)
             .height_request(config.overlay.fallback_height)
-            .margin_top(config.overlay.margin_px)
-            .margin_bottom(config.overlay.margin_px)
-            .margin_start(config.overlay.margin_px)
-            .margin_end(config.overlay.margin_px)
+            .margin_top(deadzone_px)
+            .margin_bottom(deadzone_px)
+            .margin_start(deadzone_px)
+            .margin_end(deadzone_px)
             .build();
         card.add_css_class("poe2-overlay-card");
 
@@ -175,7 +182,8 @@ impl PriceOverlay {
         card.append(&rate_row);
         card.append(&separator);
         card.append(&stack);
-        window.set_child(Some(&card));
+        deadzone_box.append(&card);
+        window.set_child(Some(&deadzone_box));
 
         let mouse_inside = Rc::new(Cell::new(false));
         let hold_modifier = Rc::new(Cell::new(config.overlay.hold_modifier));
@@ -213,12 +221,14 @@ impl PriceOverlay {
             glib::ControlFlow::Continue
         });
 
-        // Attach motion tracking to the visible card rather than the transparent outer margin.
-        let motion_controller = EventControllerMotion::new();
+        // Entering the visible card marks the pointer as inside; leaving the outer transparent
+        // deadzone (deadzone_px around all sides) triggers auto-close.
+        let card_motion = EventControllerMotion::new();
         let mouse_inside_enter = Rc::clone(&mouse_inside);
-        motion_controller.connect_enter(move |_controller, _x, _y| {
+        card_motion.connect_enter(move |_controller, _x, _y| {
             mouse_inside_enter.set(true);
         });
+        card.add_controller(card_motion);
 
         let hide_ctx = HideContext {
             mouse_inside: Rc::clone(&mouse_inside),
@@ -228,10 +238,11 @@ impl PriceOverlay {
             stack: stack.clone(),
         };
 
+        let deadzone_motion = EventControllerMotion::new();
         let hide_leave = hide_ctx.clone();
         let settings_view_leave = Rc::clone(&settings_view);
         let window_weak_leave = window.downgrade();
-        motion_controller.connect_leave(move |_controller| {
+        deadzone_motion.connect_leave(move |_controller| {
             // Ignore leave events triggered by opening a Settings dropdown popover.
             if settings_view_leave.has_open_dropdown() {
                 return;
@@ -242,7 +253,7 @@ impl PriceOverlay {
                 hide_leave.hide(&win);
             }
         });
-        card.add_controller(motion_controller);
+        deadzone_box.add_controller(deadzone_motion);
 
         let key_controller = EventControllerKey::new();
         let hide_esc = hide_ctx.clone();
@@ -315,6 +326,7 @@ impl PriceOverlay {
         Self {
             window,
             card,
+            deadzone_px,
             title_label,
             default_title,
             current_item_title,
@@ -346,7 +358,10 @@ impl PriceOverlay {
     ) {
         self.card.set_width_request(width_px);
         self.card.set_height_request(height_px);
-        self.window.set_default_size(width_px, height_px);
+        self.window.set_default_size(
+            width_px + self.deadzone_px * 2,
+            height_px + self.deadzone_px * 2,
+        );
 
         let title = item.display_title();
         let resolved_title = if title.is_empty() {
