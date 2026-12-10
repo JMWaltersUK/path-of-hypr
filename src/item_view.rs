@@ -5,8 +5,9 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, Grid, Image, Label, Orientation,
-    PolicyType, ScrolledWindow, Separator, SizeGroup, SizeGroupMode, ToggleButton, gdk, glib,
+    Align, Box as GtkBox, Button, CheckButton, ContentFit, DropDown, Entry, Grid, Image, Label,
+    Orientation, Picture, PolicyType, ScrolledWindow, Separator, SizeGroup, SizeGroupMode,
+    ToggleButton, gdk, glib,
 };
 use tracing::warn;
 
@@ -17,7 +18,6 @@ use crate::trade::{
 };
 
 const ITEM_ICON_FRAME_SIZE: i32 = 128;
-const ITEM_ICON_PIXEL_SIZE: i32 = 116;
 const CURRENCY_ICON_PIXEL_SIZE: i32 = 22;
 
 const QUOTE_CURRENCIES: [(&str, &str); 3] = [
@@ -161,7 +161,7 @@ struct CurrencyState {
 
 pub struct ItemView {
     root: GtkBox,
-    icon_image: Image,
+    icon_image: Picture,
     icon_placeholder: Label,
     item_meta_box: GtkBox,
     base_controls: Rc<RefCell<BasePropertyControls>>,
@@ -208,7 +208,7 @@ impl ItemView {
         let icon_frame = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .halign(Align::Start)
-            .valign(Align::Center)
+            .valign(Align::Fill)
             .width_request(ITEM_ICON_FRAME_SIZE)
             .height_request(ITEM_ICON_FRAME_SIZE)
             .hexpand(false)
@@ -216,11 +216,13 @@ impl ItemView {
             .build();
         icon_frame.add_css_class("poe2-item-icon-frame");
 
-        // Image::pixel_size caps rendered dimensions even for tall items like wands or staves.
-        let icon_image = Image::builder()
-            .pixel_size(ITEM_ICON_PIXEL_SIZE)
-            .halign(Align::Center)
-            .valign(Align::Center)
+        // Picture with ContentFit::Contain scales smoothly to match the header height without distorting aspect ratio.
+        let icon_image = Picture::builder()
+            .content_fit(ContentFit::Contain)
+            .can_shrink(true)
+            .halign(Align::Fill)
+            .valign(Align::Fill)
+            .hexpand(true)
             .vexpand(true)
             .visible(false)
             .build();
