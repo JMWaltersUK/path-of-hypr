@@ -759,7 +759,8 @@ fn build_parsed_affix(
             display_text.push_str(num_str);
             stat_template.push('#');
 
-            // Parse optional PoE 2 advanced tier range immediately following the roll, e.g. "(90-99)".
+            // Parse optional PoE 2 advanced tier range immediately following the roll, e.g. "(90-99)",
+            // or a single unscaled/fixed parenthetical roll like "+4(2)" on level/gem mods.
             if i < bytes.len() && bytes[i] == b'(' {
                 if let Some(close_rel) = line[i..].find(')') {
                     let inside = &line[i + 1..i + close_rel];
@@ -767,6 +768,9 @@ fn build_parsed_affix(
                         tier_mins.push(t_min);
                         let span = (t_max - t_min).abs().max(1.0);
                         next_tier_maxes.push(t_max + span);
+                        i += close_rel + 1;
+                        continue;
+                    } else if inside.trim().parse::<f64>().is_ok() {
                         i += close_rel + 1;
                         continue;
                     }
@@ -1200,5 +1204,25 @@ Item Level: 80
         assert_eq!(pseudo.len(), 1);
         assert_eq!(pseudo[0].display_text, "+50% total Elemental Resistance");
         assert_eq!(pseudo[0].kind, AffixKind::Pseudo);
+    }
+
+    #[test]
+    fn strips_single_number_parenthetical_roll_annotations() {
+        let raw = "\
+Item Class: Spears
+Rarity: Rare
+Spirit Edge
+Helix Spear
+--------
+{ Suffix Modifier \"of the Grandmaster\" (Tier: 1) \u{2014} Attack, Gem }
++4(2) to Level of all Attack Skills
+";
+        let parsed = parse_poe2_item(raw);
+        assert_eq!(parsed.affixes.len(), 1);
+        assert_eq!(parsed.affixes[0].display_text, "+4 to Level of all Attack Skills");
+        assert_eq!(parsed.affixes[0].stat_template, "+# to Level of all Attack Skills");
+        assert_eq!(parsed.affixes[0].rolled_value, Some(4.0));
+        assert_eq!(parsed.affixes[0].default_min, Some(4.0));
+        assert_eq!(parsed.affixes[0].default_max, None);
     }
 }
