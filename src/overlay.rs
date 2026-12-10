@@ -98,19 +98,11 @@ impl PriceOverlay {
             .build();
         title_label.add_css_class("poe2-overlay-title");
 
-        let default_hint = config.overlay.close_hint.clone();
-        let hint_label = Label::builder()
-            .label(&default_hint)
-            .halign(Align::End)
-            .build();
-        hint_label.add_css_class("poe2-overlay-hint");
-
         let settings_btn = Button::with_label("Settings");
         settings_btn.add_css_class("poe2-header-button");
         settings_btn.set_focusable(false);
 
         header.append(&title_label);
-        header.append(&hint_label);
         header.append(&settings_btn);
 
         // Rate-limit bar with 3 Gruvbox zones (<34% green, <67% yellow, <=100% red) and centered overlay text.

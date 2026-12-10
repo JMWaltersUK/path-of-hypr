@@ -166,6 +166,8 @@ pub fn event_socket_path_from_env() -> Result<PathBuf, IpcError> {
 pub fn is_workspace_change_event(line: &str) -> bool {
     line.starts_with("workspace>>")
         || line.starts_with("workspacev2>>")
+        || line.starts_with("activespecial>>")
+        || line.starts_with("activespecialv2>>")
         || line.starts_with("focusedmon>>")
         || line.starts_with("focusedmonv2>>")
 }
@@ -520,5 +522,15 @@ mod tests {
             compute_overlay_dimensions([1920, 1080], 0, 0, 640, 640),
             (640, 640)
         );
+    }
+
+    #[test]
+    fn detects_regular_and_special_workspace_change_events() {
+        assert!(is_workspace_change_event("workspace>>2\n"));
+        assert!(is_workspace_change_event("workspacev2>>2,2\n"));
+        assert!(is_workspace_change_event("activespecial>>magic,DP-1\n"));
+        assert!(is_workspace_change_event("activespecialv2>>-99,magic,DP-1\n"));
+        assert!(is_workspace_change_event("focusedmon>>DP-2,3\n"));
+        assert!(!is_workspace_change_event("activewindow>>steam_app_2694490,Path of Exile 2\n"));
     }
 }
