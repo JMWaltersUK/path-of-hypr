@@ -235,6 +235,7 @@ fn apply_settings(
     candidate.trade.status = update.trade_status;
     candidate.trade.default_range = update.range_mode;
     candidate.trade.default_range_percent = update.range_percent;
+    candidate.trade.preload_icons = update.preload_icons;
     let range_settings = candidate.trade.range_settings();
 
     candidate.save().map_err(|err| err.to_string())?;
@@ -428,11 +429,11 @@ fn spawn_item_icon_fetch(state: &DaemonState, item: ParsedItem, icon_key: String
     let limiter = Arc::clone(&state.rate_limiter);
     let currency_icon_urls = Arc::clone(&state.currency_icon_urls);
     let item_icon_cache = Arc::clone(&state.item_icon_cache);
-    let league = state
+    let (league, preload_icons) = state
         .config
         .read()
-        .map(|cfg| cfg.trade.league.clone())
-        .unwrap_or_default();
+        .map(|cfg| (cfg.trade.league.clone(), cfg.trade.preload_icons))
+        .unwrap_or_else(|_| (String::new(), false));
 
     let fallback_key = icon_key.clone();
     if let Err(err) = thread::Builder::new()
@@ -461,7 +462,7 @@ fn spawn_item_icon_fetch(state: &DaemonState, item: ParsedItem, icon_key: String
 
             let icon_url = if let Some(url) = static_url {
                 Some(url)
-            } else if !league.trim().is_empty() {
+            } else if preload_icons && !league.trim().is_empty() {
                 let snap = limiter.snapshot();
                 if snap.blocked_remaining_secs.is_some() || snap.ratio >= 0.50 {
                     debug!(

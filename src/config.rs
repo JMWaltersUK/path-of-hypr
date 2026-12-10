@@ -255,6 +255,7 @@ pub struct TradeConfig {
     pub status: TradeStatus,
     pub default_range: RangeMode,
     pub default_range_percent: u8,
+    pub preload_icons: bool,
 }
 
 impl TradeConfig {
@@ -340,6 +341,7 @@ impl Default for TradeConfig {
             status: TradeStatus::Available,
             default_range: RangeMode::Tier,
             default_range_percent: 90,
+            preload_icons: false,
         }
     }
 }

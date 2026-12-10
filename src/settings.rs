@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DropDown, Entry, Grid, Label, Orientation, StringList,
-    ToggleButton,
+    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, Grid, Label, Orientation,
+    StringList, ToggleButton,
 };
 
 use crate::config::{Config, HoldModifier, RangeMode, TradeStatus};
@@ -18,6 +18,7 @@ pub struct SettingsUpdate {
     pub trade_status: TradeStatus,
     pub range_mode: RangeMode,
     pub range_percent: u8,
+    pub preload_icons: bool,
 }
 
 pub struct SettingsView {
@@ -28,6 +29,7 @@ pub struct SettingsView {
     status_dropdown: DropDown,
     range_mode_dropdown: DropDown,
     range_percent_entry: Entry,
+    preload_icons_check: CheckButton,
     leagues: Rc<RefCell<Vec<LeagueInfo>>>,
     status_label: Label,
 }
@@ -95,12 +97,19 @@ impl SettingsView {
             .build();
         range_percent_entry.add_css_class("poe2-settings-entry");
 
+        let preload_icons_check =
+            CheckButton::with_label("Fetch uncached gear icons on open (uses API)");
+        preload_icons_check.set_active(config.trade.preload_icons);
+        preload_icons_check.set_halign(Align::Start);
+        preload_icons_check.add_css_class("poe2-settings-label");
+
         attach_row(&grid, 0, "Hold Modifier", &modifier_dropdown);
         attach_row(&grid, 1, "Trigger Key", &trigger_key_entry);
         attach_row(&grid, 2, "League", &league_dropdown);
         attach_row(&grid, 3, "Trade", &status_dropdown);
         attach_row(&grid, 4, "Roll Range", &range_mode_dropdown);
         attach_row(&grid, 5, "Roll Percent %", &range_percent_entry);
+        attach_row(&grid, 6, "Preload Icons", &preload_icons_check);
 
         let status_label = Label::builder()
             .xalign(0.0)
@@ -141,6 +150,7 @@ impl SettingsView {
         let status_dd_ref = status_dropdown.clone();
         let range_mode_ref = range_mode_dropdown.clone();
         let range_pct_ref = range_percent_entry.clone();
+        let preload_ref = preload_icons_check.clone();
         let leagues_ref = Rc::clone(&leagues);
         let status_label_ref = status_label.clone();
         save_btn.connect_clicked(move |_| {
@@ -168,6 +178,7 @@ impl SettingsView {
                 trade_status: TradeStatus::from_index(status_dd_ref.selected()),
                 range_mode: RangeMode::from_index(range_mode_ref.selected()),
                 range_percent,
+                preload_icons: preload_ref.is_active(),
             };
 
             status_label_ref.remove_css_class("poe2-settings-status-ok");
@@ -195,6 +206,7 @@ impl SettingsView {
             status_dropdown,
             range_mode_dropdown,
             range_percent_entry,
+            preload_icons_check,
             leagues,
             status_label,
         }
@@ -241,6 +253,8 @@ impl SettingsView {
             .set_selected(config.trade.default_range.index());
         self.range_percent_entry
             .set_text(&config.trade.default_range_percent.to_string());
+        self.preload_icons_check
+            .set_active(config.trade.preload_icons);
 
         let leagues_guard = self.leagues.borrow();
         if !leagues_guard.is_empty() {
