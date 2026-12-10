@@ -1,10 +1,17 @@
 use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 pub const POLICY_SEARCH: &str = "trade-search-request-limit";
 pub const POLICY_FETCH: &str = "trade-fetch-request-limit";
 pub const POLICY_EXCHANGE: &str = "trade-exchange-request-limit";
+const STATE_FILE_NAME: &str = "rate_limit_state.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitZone {
@@ -112,6 +119,44 @@ impl Bucket {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedRateLimitState {
+    #[serde(default)]
+    blocked_until_unix_ms: Option<u64>,
+    #[serde(default)]
+    policies: HashMap<String, Vec<PersistedBucket>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedBucket {
+    max_hits: u32,
+    period_secs: u64,
+    #[serde(default)]
+    hits_unix_ms: Vec<u64>,
+    #[serde(default)]
+    server_hits: u32,
+    #[serde(default)]
+    server_updated_at_unix_ms: Option<u64>,
+}
+
+pub fn default_state_path() -> Option<PathBuf> {
+    if let Some(xdg_cache) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(xdg_cache)
+                .join("path-of-hypr")
+                .join(STATE_FILE_NAME),
+        );
+    }
+    env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("path-of-hypr")
+                .join(STATE_FILE_NAME)
+        })
+}
+
 struct LimiterState {
     policies: HashMap<String, Vec<Bucket>>,
     blocked_until: Option<Instant>,
@@ -119,6 +164,7 @@ struct LimiterState {
 
 pub struct RateLimiter {
     inner: Mutex<LimiterState>,
+    state_path: Option<PathBuf>,
 }
 
 impl Default for RateLimiter {
@@ -129,26 +175,20 @@ impl Default for RateLimiter {
 
 impl RateLimiter {
     pub fn new() -> Self {
-        let mut policies = HashMap::new();
-        // Conservative defaults per GGG endpoint policy until server headers arrive.
-        policies.insert(
-            POLICY_SEARCH.to_string(),
-            vec![Bucket::new(5, 10), Bucket::new(15, 60), Bucket::new(30, 300)],
-        );
-        policies.insert(
-            POLICY_FETCH.to_string(),
-            vec![Bucket::new(6, 4), Bucket::new(12, 12)],
-        );
-        policies.insert(
-            POLICY_EXCHANGE.to_string(),
-            vec![Bucket::new(3, 10), Bucket::new(10, 60), Bucket::new(20, 300)],
-        );
-
         Self {
-            inner: Mutex::new(LimiterState {
-                policies,
-                blocked_until: None,
-            }),
+            inner: Mutex::new(default_limiter_state()),
+            state_path: None,
+        }
+    }
+
+    pub fn with_persistence(path: PathBuf) -> Self {
+        let mut state = default_limiter_state();
+        if let Some(loaded) = load_persisted_state(&path, Instant::now(), unix_now_ms()) {
+            state = loaded;
+        }
+        Self {
+            inner: Mutex::new(state),
+            state_path: Some(path),
         }
     }
 
@@ -239,7 +279,9 @@ impl RateLimiter {
             }
         }
 
-        Ok(current_max_ratio(&state))
+        let ratio = current_max_ratio(&state);
+        self.persist_state(&state, now);
+        Ok(ratio)
     }
 
     pub fn update_policy_from_headers(
@@ -282,6 +324,10 @@ impl RateLimiter {
         }
 
         if parsed_pairs.is_empty() {
+            if retry_after_secs.is_some_and(|s| s > 0) {
+                prune_all(&mut state, now);
+                self.persist_state(&state, now);
+            }
             return;
         }
 
@@ -312,6 +358,18 @@ impl RateLimiter {
         }
 
         state.policies.insert(policy.to_string(), next_buckets);
+        prune_all(&mut state, now);
+        self.persist_state(&state, now);
+    }
+
+    fn persist_state(&self, state: &LimiterState, now: Instant) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        let persisted = serialize_state(state, now, unix_now_ms());
+        if let Err(err) = save_persisted_state(path, &persisted) {
+            warn!(error = %err, path = %path.display(), "failed to persist rate limit state");
+        }
     }
 
     pub fn snapshot(&self) -> RateLimitSnapshot {
@@ -339,6 +397,151 @@ impl RateLimiter {
             blocked_remaining_secs: None,
         }
     }
+}
+
+fn default_limiter_state() -> LimiterState {
+    let mut policies = HashMap::new();
+    // Conservative defaults per GGG endpoint policy until server headers arrive.
+    policies.insert(
+        POLICY_SEARCH.to_string(),
+        vec![Bucket::new(5, 10), Bucket::new(15, 60), Bucket::new(30, 300)],
+    );
+    policies.insert(
+        POLICY_FETCH.to_string(),
+        vec![Bucket::new(6, 4), Bucket::new(12, 12)],
+    );
+    policies.insert(
+        POLICY_EXCHANGE.to_string(),
+        vec![Bucket::new(3, 10), Bucket::new(10, 60), Bucket::new(20, 300)],
+    );
+    LimiterState {
+        policies,
+        blocked_until: None,
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn serialize_state(state: &LimiterState, now: Instant, now_unix_ms: u64) -> PersistedRateLimitState {
+    let blocked_until_unix_ms = state.blocked_until.and_then(|until| {
+        if until > now {
+            Some(now_unix_ms.saturating_add(until.duration_since(now).as_millis() as u64))
+        } else {
+            None
+        }
+    });
+
+    let mut policies = HashMap::with_capacity(state.policies.len());
+    for (policy, buckets) in &state.policies {
+        let serialized_buckets: Vec<PersistedBucket> = buckets
+            .iter()
+            .map(|b| {
+                let period_ms = b.period.as_millis() as u64;
+                let hits_unix_ms: Vec<u64> = b
+                    .hits
+                    .iter()
+                    .filter_map(|&ts| {
+                        let age_ms = now.saturating_duration_since(ts).as_millis() as u64;
+                        if age_ms < period_ms {
+                            Some(now_unix_ms.saturating_sub(age_ms))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                let (server_hits, server_updated_at_unix_ms) = match b.server_updated_at {
+                    Some(ts) => {
+                        let age_ms = now.saturating_duration_since(ts).as_millis() as u64;
+                        if age_ms < period_ms && b.server_hits > 0 {
+                            (b.server_hits, Some(now_unix_ms.saturating_sub(age_ms)))
+                        } else {
+                            (0, None)
+                        }
+                    }
+                    None => (0, None),
+                };
+
+                PersistedBucket {
+                    max_hits: b.max_hits,
+                    period_secs: b.period.as_secs(),
+                    hits_unix_ms,
+                    server_hits,
+                    server_updated_at_unix_ms,
+                }
+            })
+            .collect();
+        policies.insert(policy.clone(), serialized_buckets);
+    }
+
+    PersistedRateLimitState {
+        blocked_until_unix_ms,
+        policies,
+    }
+}
+
+fn save_persisted_state(path: &Path, state: &PersistedRateLimitState) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string(state).map_err(std::io::Error::other)?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, json)?;
+    fs::rename(&tmp_path, path)
+}
+
+fn load_persisted_state(path: &Path, now: Instant, now_unix_ms: u64) -> Option<LimiterState> {
+    let raw = fs::read_to_string(path).ok()?;
+    let persisted: PersistedRateLimitState = serde_json::from_str(&raw).ok()?;
+    let mut state = default_limiter_state();
+
+    if let Some(until_ms) = persisted.blocked_until_unix_ms
+        && until_ms > now_unix_ms
+    {
+        state.blocked_until = Some(now + Duration::from_millis(until_ms - now_unix_ms));
+    }
+
+    for (policy, persisted_buckets) in persisted.policies {
+        if persisted_buckets.is_empty() {
+            continue;
+        }
+        let mut restored = Vec::with_capacity(persisted_buckets.len());
+        for pb in persisted_buckets {
+            let mut bucket = Bucket::new(pb.max_hits, pb.period_secs);
+            let period_ms = bucket.period.as_millis() as u64;
+
+            for hit_ms in pb.hits_unix_ms {
+                let age_ms = now_unix_ms.saturating_sub(hit_ms);
+                if age_ms < period_ms
+                    && let Some(ts) = now.checked_sub(Duration::from_millis(age_ms))
+                {
+                    bucket.hits.push_back(ts);
+                }
+            }
+
+            if let Some(updated_ms) = pb.server_updated_at_unix_ms {
+                let age_ms = now_unix_ms.saturating_sub(updated_ms);
+                if age_ms < period_ms
+                    && pb.server_hits > 0
+                    && let Some(ts) = now.checked_sub(Duration::from_millis(age_ms))
+                {
+                    bucket.server_hits = pb.server_hits;
+                    bucket.server_updated_at = Some(ts);
+                }
+            }
+
+            restored.push(bucket);
+        }
+        state.policies.insert(policy, restored);
+    }
+
+    prune_all(&mut state, now);
+    Some(state)
 }
 
 fn prune_all(state: &mut LimiterState, now: Instant) {
@@ -446,5 +649,48 @@ mod tests {
     fn parses_ggg_rate_limit_headers() {
         let parsed = parse_rate_limit_tuples("5:10:60,15:60:120");
         assert_eq!(parsed, vec![(5, 10, 60), (15, 60, 120)]);
+    }
+
+    #[test]
+    fn persists_active_usage_and_prunes_expired_entries_across_restarts() {
+        let path = env::temp_dir().join(format!(
+            "path_of_hypr_rl_test_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let limiter = RateLimiter::with_persistence(path.clone());
+        limiter.update_policy_from_headers(
+            POLICY_SEARCH,
+            &[("5:10:60,30:300:600", "2:10:0,20:300:0")],
+            Some(90),
+        );
+
+        let reloaded = RateLimiter::with_persistence(path.clone());
+        let snap = reloaded.snapshot();
+        assert_eq!(snap.ratio, 1.0);
+        assert!(snap.blocked_remaining_secs.is_some_and(|s| s >= 85 && s <= 90));
+
+        // Verify an expired persisted file prunes back to 0% on reload.
+        let expired = PersistedRateLimitState {
+            blocked_until_unix_ms: Some(1),
+            policies: HashMap::from([(
+                POLICY_SEARCH.to_string(),
+                vec![PersistedBucket {
+                    max_hits: 30,
+                    period_secs: 300,
+                    hits_unix_ms: vec![1, 2, 3],
+                    server_hits: 25,
+                    server_updated_at_unix_ms: Some(1),
+                }],
+            )]),
+        };
+        save_persisted_state(&path, &expired).expect("write expired state");
+        let after_expiry = RateLimiter::with_persistence(path.clone());
+        let expired_snap = after_expiry.snapshot();
+        assert_eq!(expired_snap.ratio, 0.0);
+        assert_eq!(expired_snap.blocked_remaining_secs, None);
+
+        let _ = fs::remove_file(&path);
     }
 }

@@ -39,7 +39,7 @@ use crate::ipc::{
 };
 use crate::overlay::PriceOverlay;
 use crate::parser::{ItemRarity, ParsedItem, parse_poe2_item};
-use crate::rate_limit::RateLimiter;
+use crate::rate_limit::{RateLimiter, default_state_path};
 use crate::settings::SettingsUpdate;
 use crate::theme::load_css;
 use crate::toast::ToastOverlay;
@@ -854,7 +854,11 @@ fn ensure_daemon_initialized(app: &Application, initial_config: &Config) {
 
         load_css();
         let shared_config = Arc::new(RwLock::new(initial_config.clone()));
-        let rate_limiter = Arc::new(RateLimiter::new());
+        let rate_limiter = Arc::new(
+            default_state_path()
+                .map(RateLimiter::with_persistence)
+                .unwrap_or_else(RateLimiter::new),
+        );
         let trade_client = Arc::new(TradeClient::new(
             &initial_config.trade,
             Arc::clone(&rate_limiter),
