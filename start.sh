@@ -87,16 +87,21 @@ EOF
 }
 
 check_hyprland_lua() {
-    [[ -f "${HYPRLAND_LUA}" ]] || fail "Hyprland Lua config not found at ${HYPRLAND_LUA}"
+    if [[ ! -f "${HYPRLAND_LUA}" ]]; then
+        mkdir -p "$(dirname -- "${HYPRLAND_LUA}")"
+        printf 'require("config.path-of-hypr")\n' > "${HYPRLAND_LUA}"
+        info "Created ${HYPRLAND_LUA} with require(\"config.path-of-hypr\")"
+        return 0
+    fi
 
     if grep -Eq -- 'require\(\s*["'\'']config\.path-of-hypr["'\'']\s*\)' "${HYPRLAND_LUA}"; then
         info "Found require(\"config.path-of-hypr\") in ${HYPRLAND_LUA}"
         return 0
     fi
 
-    warn "${HYPRLAND_LUA} is missing: require(\"config.path-of-hypr\")"
-    printf '\nAdd this line to %s:\n\n  require("config.path-of-hypr")\n\n' "${HYPRLAND_LUA}" >&2
-    return 1
+    printf '\nrequire("config.path-of-hypr")\n' >> "${HYPRLAND_LUA}"
+    info "Added require(\"config.path-of-hypr\") to ${HYPRLAND_LUA}"
+    return 0
 }
 
 restart_daemon() {

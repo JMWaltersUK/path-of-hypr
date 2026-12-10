@@ -12,7 +12,7 @@ sudo pacman -S gtk4 gtk4-layer-shell
 
 ## Build, Start & Test
 
-Run `./start.sh` to build the release binary in-place (`target/release/path-of-hypr`), verify `~/.config/hypr/config/path-of-hypr.lua` and `~/.config/hypr/hyprland.lua`, stop any existing daemon, reload Hyprland, and launch the new daemon detached:
+Run `./start.sh` to build the release binary in-place (`target/release/path-of-hypr`), set up `~/.config/hypr/config/path-of-hypr.lua` and wire `require("config.path-of-hypr")` into `~/.config/hypr/hyprland.lua` automatically, stop any existing daemon, reload Hyprland, and launch the new daemon detached:
 
 ```bash
 ./start.sh
@@ -84,25 +84,31 @@ Optional TOML config path: `~/.config/path-of-hypr/config.toml` (all keys are op
 [hyprland]
 target_window_classes = ["steam_app_2694490", "pathofexile"]
 socket_timeout_ms = 500
-copy_shortcut_mods = "CTRL ALT"
-copy_shortcut_key = "c"
+trigger_key = "D"
 
 [clipboard]
-pre_copy_delay_ms = 40
+pre_copy_delay_ms = 65
+retry_after_ms = 180
 poll_timeout_ms = 450
 poll_interval_ms = 25
 valid_prefixes = ["Item Class:", "Rarity:"]
 
 [overlay]
-width_percent = 50
-height_percent = 75
+width_percent = 60
+height_percent = 80
 fallback_width = 640
 fallback_height = 640
 margin_px = 16
+deadzone_px = 48
 hold_modifier = "ctrl" # "ctrl", "alt", "shift", "super", or "none"
 
 [toast]
 width = 420
 top_margin_px = 48
 duration_ms = 2600
+
+[trade]
+league = "Standard"
+status = "available" # "available", "securable", "onlineleague", "online", or "any"
+max_listings = 10
 ```
