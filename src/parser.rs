@@ -124,16 +124,44 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
     let mut mirrored = false;
     let mut affixes = Vec::new();
 
-    if let Some(header) = sections.first() {
+    // Find the section containing Item Class / Rarity (skipping any leading unusable-item banner).
+    let header_idx = sections
+        .iter()
+        .position(|sec| {
+            sec.iter()
+                .any(|l| l.starts_with("Item Class:") || l.starts_with("Rarity:"))
+        })
+        .unwrap_or(0);
+
+    let mut body_start = header_idx + 1;
+    if let Some(header) = sections.get(header_idx) {
         let mut header_names = Vec::new();
         for &line in header {
-            if let Some(rest) = line.strip_prefix("Item Class:") {
+            if is_unusable_warning(line) {
+                continue;
+            } else if let Some(rest) = line.strip_prefix("Item Class:") {
                 item_class = rest.trim().to_string();
             } else if let Some(rest) = line.strip_prefix("Rarity:") {
                 rarity = parse_rarity(rest.trim());
             } else {
                 header_names.push(line);
             }
+        }
+
+        // PoE 2 sometimes separates the unusable-item banner from the item name/base with `--------`.
+        if header_names.is_empty()
+            && let Some(next_sec) = sections.get(body_start)
+            && !section_has_affix_markers(next_sec)
+            && !next_sec
+                .first()
+                .is_some_and(|first| first.contains(':') && !first.ends_with(':'))
+        {
+            for &line in next_sec {
+                if !is_unusable_warning(line) {
+                    header_names.push(line);
+                }
+            }
+            body_start += 1;
         }
 
         match header_names.as_slice() {
@@ -150,10 +178,13 @@ pub fn parse_poe2_item(raw: &str) -> ParsedItem {
 
     let has_advanced_headers = sections
         .iter()
-        .skip(1)
+        .skip(body_start)
         .any(|section| section.iter().any(|line| is_brace_header(line)));
 
-    for section in sections.iter().skip(1) {
+    for section in sections.iter().skip(body_start) {
+        if section.len() == 1 && is_unusable_warning(section[0]) {
+            continue;
+        }
         if section.len() == 1 {
             let single = section[0];
             if single.eq_ignore_ascii_case("Corrupted") {
@@ -285,6 +316,12 @@ fn is_non_affix_section(lines: &[&str]) -> bool {
     }
 
     false
+}
+
+fn is_unusable_warning(line: &str) -> bool {
+    line.trim()
+        .to_ascii_lowercase()
+        .starts_with("you cannot use this item")
 }
 
 fn is_brace_header(line: &str) -> bool {
@@ -952,5 +989,40 @@ Item Level: 81
         assert_eq!(parsed_bow.properties.physical_dps, Some(150.0));
         assert_eq!(parsed_bow.properties.elemental_dps, Some(75.0));
         assert_eq!(parsed_bow.properties.total_dps, Some(225.0));
+    }
+
+    #[test]
+    fn ignores_unusable_item_warning_banner_in_header() {
+        let separated = "\
+Item Class: Staves
+Rarity: Unique
+You cannot use this item. Its stats will be ignored
+--------
+Sire of Shards
+Chiming Staff
+--------
+Item Level: 79
+--------
+{ Unique Modifier }
+20% increased Cast Speed
+";
+        let parsed = parse_poe2_item(separated);
+        assert_eq!(parsed.rarity, ItemRarity::Unique);
+        assert_eq!(parsed.name.as_deref(), Some("Sire of Shards"));
+        assert_eq!(parsed.base_type, "Chiming Staff");
+        assert_eq!(parsed.affixes.len(), 1);
+
+        let inline = "\
+Item Class: Staves
+Rarity: Unique
+You cannot use this item. Its stats will be ignored
+Sire of Shards
+Chiming Staff
+--------
+Item Level: 79
+";
+        let parsed_inline = parse_poe2_item(inline);
+        assert_eq!(parsed_inline.name.as_deref(), Some("Sire of Shards"));
+        assert_eq!(parsed_inline.base_type, "Chiming Staff");
     }
 }
