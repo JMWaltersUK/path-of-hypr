@@ -387,6 +387,26 @@ progressbar.poe2-rate-red progress {{
     font-weight: 600;
 }}
 
+.poe2-badge-instant {{
+    background-color: alpha({aqua}, 0.25);
+    color: {aqua_bright};
+    border: 1px solid alpha({aqua_bright}, 0.65);
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}}
+
+.poe2-badge-in-person {{
+    background-color: alpha({bg2}, 0.80);
+    color: {fg3};
+    border: 1px solid {bg3};
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 600;
+}}
+
 .poe2-results-placeholder {{
     color: {fg4};
     font-size: 16px;
@@ -411,6 +431,7 @@ progressbar.poe2-rate-red progress {{
             red_bright = self.red_bright,
             green = self.green,
             green_bright = self.green_bright,
+            aqua = self.aqua,
             aqua_bright = self.aqua_bright,
             orange_bright = self.orange_bright,
         )

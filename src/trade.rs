@@ -368,6 +368,7 @@ pub struct TradeListing {
     pub item_name: String,
     pub item_icon: Option<String>,
     pub ilvl: Option<u32>,
+    pub instant_buyout: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -813,6 +814,8 @@ impl TradeClient {
             if item_icon.is_none() {
                 item_icon = entry.item.icon.clone();
             }
+            let instant_buyout =
+                status == TradeStatus::Securable || entry.listing.is_instant_buyout();
             if let Some(price) = entry.listing.price {
                 let item_name = if !entry.item.name.is_empty() {
                     format!("{} ({})", entry.item.name, entry.item.type_line)
@@ -827,6 +830,7 @@ impl TradeClient {
                     item_name,
                     item_icon: entry.item.icon,
                     ilvl: entry.item.ilvl,
+                    instant_buyout,
                 });
             }
         }
@@ -1475,6 +1479,22 @@ struct FetchListing {
     #[serde(default)]
     account: FetchAccount,
     price: Option<FetchPrice>,
+    #[serde(default)]
+    fee: Option<u64>,
+    #[serde(default)]
+    hideout_token: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+}
+
+impl FetchListing {
+    fn is_instant_buyout(&self) -> bool {
+        self.fee.is_some()
+            || self.hideout_token.as_deref().is_some_and(|t| !t.is_empty())
+            || self.method.as_deref().is_some_and(|m| {
+                m.eq_ignore_ascii_case("merchant") || m.eq_ignore_ascii_case("securable")
+            })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1841,5 +1861,19 @@ mod tests {
         );
         assert_eq!(compute_median(&[50.0, 55.0, 300.0]), Some(55.0));
         assert_eq!(compute_median(&[50.0, 60.0]), Some(55.0));
+    }
+
+    #[test]
+    fn detects_instant_buyout_vs_in_person_listings() {
+        let instant: FetchListing = serde_json::from_str(
+            r#"{"indexed":"","account":{"name":"a"},"fee":1500,"hideout_token":"tok"}"#,
+        )
+        .expect("parse instant listing");
+        assert!(instant.is_instant_buyout());
+
+        let in_person: FetchListing =
+            serde_json::from_str(r#"{"indexed":"","account":{"name":"b"},"method":"psapi"}"#)
+                .expect("parse in-person listing");
+        assert!(!in_person.is_instant_buyout());
     }
 }

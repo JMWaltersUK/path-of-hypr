@@ -871,8 +871,23 @@ impl ItemView {
             info_col.append(&name_label);
             info_col.append(&meta_label);
 
+            let trade_badge = Label::builder()
+                .label(if listing.instant_buyout {
+                    "Instant"
+                } else {
+                    "In-Person"
+                })
+                .valign(Align::Center)
+                .build();
+            trade_badge.add_css_class(if listing.instant_buyout {
+                "poe2-badge-instant"
+            } else {
+                "poe2-badge-in-person"
+            });
+
             row.append(&price_box);
             row.append(&info_col);
+            row.append(&trade_badge);
             self.results_box.append(&row);
         }
     }
