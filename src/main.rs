@@ -359,11 +359,7 @@ fn spawn_metadata_loader(
             if let Some(ref fresh) = cached
                 && fresh.is_fresh()
             {
-                info!(
-                    leagues = fresh.leagues.len(),
-                    icons = fresh.currency_icons.len(),
-                    "loaded PoE 2 metadata from 24h disk cache (0 API requests)"
-                );
+                debug!(leagues = fresh.leagues.len(), "loaded metadata cache");
                 apply_loaded_metadata(
                     fresh.clone(),
                     &shared_config,
@@ -376,13 +372,9 @@ fn spawn_metadata_loader(
 
             match trade_client.fetch_all_metadata() {
                 Ok(fresh) => {
-                    info!(
-                        leagues = fresh.leagues.len(),
-                        icons = fresh.currency_icons.len(),
-                        "fetched fresh PoE 2 trade2 metadata"
-                    );
+                    info!(leagues = fresh.leagues.len(), "refreshed trade2 metadata");
                     if let Err(err) = save_metadata_cache(&fresh) {
-                        warn!(error = %err, "failed to save PoE 2 metadata cache");
+                        warn!(error = %err, "failed to save metadata cache");
                     }
                     apply_loaded_metadata(
                         fresh,
@@ -393,9 +385,9 @@ fn spawn_metadata_loader(
                     );
                 }
                 Err(err) => {
-                    warn!(error = %err, "failed to fetch PoE 2 trade2 metadata");
+                    warn!(error = %err, "failed to fetch trade2 metadata");
                     if let Some(stale) = cached {
-                        info!("falling back to cached PoE 2 metadata");
+                        warn!("using stale metadata cache");
                         apply_loaded_metadata(
                             stale,
                             &shared_config,
@@ -835,7 +827,7 @@ fn ensure_daemon_initialized(app: &Application, initial_config: &Config) {
     UI_STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_some() {
-            info!("daemon instance already initialized");
+            debug!("daemon instance already initialized");
             return;
         }
 
@@ -906,11 +898,7 @@ fn ensure_daemon_initialized(app: &Application, initial_config: &Config) {
             trigger_in_flight: Arc::new(AtomicBool::new(false)),
             search_in_flight: Arc::new(AtomicBool::new(false)),
         });
-        info!(
-            overlay_ns = %initial_config.application.overlay_namespace,
-            toast_ns = %initial_config.application.toast_namespace,
-            "path-of-hypr daemon started"
-        );
+        info!("daemon started");
     });
 }
 
@@ -1098,7 +1086,7 @@ fn main() -> ExitCode {
         env::args_os().nth(1).and_then(|a| a.into_string().ok()) == Some("--daemon".to_string());
     let log_path = init_tracing(is_daemon);
     if let Some(path) = &log_path {
-        info!(log_file = %path.display(), "daemon file logging enabled");
+        debug!(log_file = %path.display(), "daemon file logging enabled");
     }
 
     let config = match Config::load() {

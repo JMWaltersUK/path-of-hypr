@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::config::{TradeConfig, TradeStatus};
 use crate::parser::{AffixKind, ItemRarity, ParsedItem};
@@ -617,12 +617,12 @@ impl TradeClient {
             "{TRADE2_BASE_URL}/exchange/poe2/{}",
             encode_url_segment(league_trimmed)
         );
-        info!(
+        debug!(
             league = %league_trimmed,
             want = %want_id,
             have = %have_id,
             status = %status.api_option(),
-            "submitting PoE 2 bulk exchange search"
+            "submitting bulk exchange search"
         );
 
         let mut resp = self
@@ -724,10 +724,10 @@ impl TradeClient {
             "{TRADE2_BASE_URL}/search/poe2/{}",
             encode_url_segment(league_trimmed)
         );
-        info!(
+        debug!(
             league = %league_trimmed,
             query = %payload["query"],
-            "submitting PoE 2 trade search"
+            "submitting trade search"
         );
 
         let mut search_resp = self
