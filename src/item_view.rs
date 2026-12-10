@@ -1,0 +1,800 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::process::Command;
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Box as GtkBox, Button, CheckButton, Entry, Image, Label, Orientation, PolicyType,
+    ScrolledWindow, Separator, SizeGroup, SizeGroupMode, gdk, glib,
+};
+use tracing::warn;
+
+use crate::parser::{AffixKind, AffixSlot, ItemRarity, ParsedAffix, ParsedItem};
+use crate::trade::{
+    AffixFilter, BaseSearchFilters, FloatBounds, NumericBounds, TradeSearchResult,
+    trade_website_url,
+};
+
+const ITEM_ICON_FRAME_SIZE: i32 = 128;
+const ITEM_ICON_PIXEL_SIZE: i32 = 116;
+const CURRENCY_ICON_PIXEL_SIZE: i32 = 22;
+
+struct AffixRowControl {
+    kind: AffixKind,
+    stat_template: String,
+    check: CheckButton,
+    min_entry: Entry,
+    max_entry: Entry,
+}
+
+struct LevelFilterControl {
+    check: CheckButton,
+    min_entry: Entry,
+    max_entry: Entry,
+}
+
+impl LevelFilterControl {
+    fn collect_u32(&self) -> Option<NumericBounds> {
+        if !self.check.is_active() {
+            return None;
+        }
+        let bounds = NumericBounds {
+            min: parse_opt_u32(&self.min_entry.text()),
+            max: parse_opt_u32(&self.max_entry.text()),
+        };
+        if bounds.is_empty() {
+            None
+        } else {
+            Some(bounds)
+        }
+    }
+
+    fn collect_f64(&self) -> Option<FloatBounds> {
+        if !self.check.is_active() {
+            return None;
+        }
+        let bounds = FloatBounds {
+            min: parse_opt_f64(&self.min_entry.text()),
+            max: parse_opt_f64(&self.max_entry.text()),
+        };
+        if bounds.is_empty() {
+            None
+        } else {
+            Some(bounds)
+        }
+    }
+}
+
+#[derive(Default)]
+struct BasePropertyControls {
+    match_base: Option<CheckButton>,
+    item_level: Option<LevelFilterControl>,
+    required_level: Option<LevelFilterControl>,
+    quality: Option<LevelFilterControl>,
+    armour: Option<LevelFilterControl>,
+    evasion: Option<LevelFilterControl>,
+    energy_shield: Option<LevelFilterControl>,
+    block_chance: Option<LevelFilterControl>,
+    spirit: Option<LevelFilterControl>,
+    physical_dps: Option<LevelFilterControl>,
+    elemental_dps: Option<LevelFilterControl>,
+    total_dps: Option<LevelFilterControl>,
+    attacks_per_second: Option<LevelFilterControl>,
+    crit_chance: Option<LevelFilterControl>,
+    sockets: Option<LevelFilterControl>,
+    gem_level: Option<LevelFilterControl>,
+    waystone_tier: Option<LevelFilterControl>,
+}
+
+impl BasePropertyControls {
+    fn collect(&self) -> BaseSearchFilters {
+        BaseSearchFilters {
+            match_base: self
+                .match_base
+                .as_ref()
+                .map(|cb| cb.is_active())
+                .unwrap_or(true),
+            item_level: self.item_level.as_ref().and_then(LevelFilterControl::collect_u32),
+            required_level: self
+                .required_level
+                .as_ref()
+                .and_then(LevelFilterControl::collect_u32),
+            quality: self.quality.as_ref().and_then(LevelFilterControl::collect_u32),
+            armour: self.armour.as_ref().and_then(LevelFilterControl::collect_u32),
+            evasion: self.evasion.as_ref().and_then(LevelFilterControl::collect_u32),
+            energy_shield: self
+                .energy_shield
+                .as_ref()
+                .and_then(LevelFilterControl::collect_u32),
+            block_chance: self
+                .block_chance
+                .as_ref()
+                .and_then(LevelFilterControl::collect_u32),
+            spirit: self.spirit.as_ref().and_then(LevelFilterControl::collect_u32),
+            physical_dps: self
+                .physical_dps
+                .as_ref()
+                .and_then(LevelFilterControl::collect_f64),
+            elemental_dps: self
+                .elemental_dps
+                .as_ref()
+                .and_then(LevelFilterControl::collect_f64),
+            total_dps: self.total_dps.as_ref().and_then(LevelFilterControl::collect_f64),
+            attacks_per_second: self
+                .attacks_per_second
+                .as_ref()
+                .and_then(LevelFilterControl::collect_f64),
+            crit_chance: self
+                .crit_chance
+                .as_ref()
+                .and_then(LevelFilterControl::collect_f64),
+            sockets: self.sockets.as_ref().and_then(LevelFilterControl::collect_u32),
+            gem_level: self.gem_level.as_ref().and_then(LevelFilterControl::collect_u32),
+            waystone_tier: self
+                .waystone_tier
+                .as_ref()
+                .and_then(LevelFilterControl::collect_u32),
+        }
+    }
+}
+
+pub struct ItemView {
+    root: GtkBox,
+    icon_image: Image,
+    icon_placeholder: Label,
+    item_meta_box: GtkBox,
+    base_controls: Rc<RefCell<BasePropertyControls>>,
+    affixes_box: GtkBox,
+    affix_rows: Rc<RefCell<Vec<AffixRowControl>>>,
+    current_item: Rc<RefCell<Option<ParsedItem>>>,
+    status_label: Label,
+    results_box: GtkBox,
+    results_scroll: ScrolledWindow,
+    open_web_btn: Button,
+    last_web_url: Rc<RefCell<Option<String>>>,
+}
+
+impl ItemView {
+    pub fn new(on_search: Rc<dyn Fn(ParsedItem, Vec<AffixFilter>, BaseSearchFilters)>) -> Self {
+        // Two equal 50/50 columns separated by a crisp 1px vertical divider.
+        let root = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(12)
+            .vexpand(true)
+            .build();
+
+        let column_size_group = SizeGroup::new(SizeGroupMode::Horizontal);
+
+        // Left column (50%): item image + name/level header, separator, grouped affixes, Search button.
+        let left_col = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(8)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        column_size_group.add_widget(&left_col);
+
+        let item_header_box = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(12)
+            .build();
+
+        let icon_frame = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .halign(Align::Start)
+            .valign(Align::Center)
+            .width_request(ITEM_ICON_FRAME_SIZE)
+            .height_request(ITEM_ICON_FRAME_SIZE)
+            .hexpand(false)
+            .vexpand(false)
+            .build();
+        icon_frame.add_css_class("poe2-item-icon-frame");
+
+        // Image::pixel_size caps rendered dimensions even for tall items like wands or staves.
+        let icon_image = Image::builder()
+            .pixel_size(ITEM_ICON_PIXEL_SIZE)
+            .halign(Align::Center)
+            .valign(Align::Center)
+            .vexpand(true)
+            .visible(false)
+            .build();
+
+        let icon_placeholder = Label::builder()
+            .label("No Image")
+            .halign(Align::Center)
+            .valign(Align::Center)
+            .vexpand(true)
+            .build();
+        icon_placeholder.add_css_class("poe2-item-icon-placeholder");
+
+        icon_frame.append(&icon_image);
+        icon_frame.append(&icon_placeholder);
+
+        let item_meta_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(6)
+            .hexpand(true)
+            .valign(Align::Center)
+            .build();
+
+        item_header_box.append(&icon_frame);
+        item_header_box.append(&item_meta_box);
+
+        let affixes_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(5)
+            .build();
+
+        let affixes_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .vexpand(true)
+            .child(&affixes_box)
+            .build();
+
+        let search_btn = Button::with_label("Search");
+        search_btn.add_css_class("poe2-btn-primary");
+        search_btn.set_hexpand(true);
+
+        left_col.append(&item_header_box);
+        left_col.append(&affixes_scroll);
+        left_col.append(&search_btn);
+
+        // Right column (50%): match summary + scrollable search results list + Open in website button.
+        let right_col = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(8)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        column_size_group.add_widget(&right_col);
+
+        let status_label = Label::builder()
+            .label("Ready.")
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        status_label.add_css_class("poe2-overlay-hint");
+
+        let results_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(4)
+            .build();
+
+        let results_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .vexpand(true)
+            .child(&results_box)
+            .build();
+
+        let open_web_btn = Button::with_label("Open in website");
+        open_web_btn.add_css_class("poe2-btn-secondary");
+        open_web_btn.set_hexpand(true);
+        open_web_btn.set_sensitive(false);
+
+        right_col.append(&status_label);
+        right_col.append(&results_scroll);
+        right_col.append(&open_web_btn);
+
+        let divider = Separator::new(Orientation::Vertical);
+        divider.add_css_class("poe2-vertical-separator");
+
+        root.append(&left_col);
+        root.append(&divider);
+        root.append(&right_col);
+
+        let base_controls: Rc<RefCell<BasePropertyControls>> =
+            Rc::new(RefCell::new(BasePropertyControls::default()));
+        let affix_rows: Rc<RefCell<Vec<AffixRowControl>>> = Rc::new(RefCell::new(Vec::new()));
+        let current_item: Rc<RefCell<Option<ParsedItem>>> = Rc::new(RefCell::new(None));
+        let last_web_url: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+        let url_for_open = Rc::clone(&last_web_url);
+        open_web_btn.connect_clicked(move |_| {
+            let Some(url) = url_for_open.borrow().clone() else {
+                return;
+            };
+            if let Err(err) = Command::new("xdg-open").arg(&url).spawn() {
+                warn!(error = %err, url = %url, "failed to open trade website via xdg-open");
+            }
+        });
+
+        let item_for_search = Rc::clone(&current_item);
+        let rows_for_search = Rc::clone(&affix_rows);
+        let base_for_search = Rc::clone(&base_controls);
+        search_btn.connect_clicked(move |_| {
+            let Some(item) = item_for_search.borrow().clone() else {
+                return;
+            };
+            let filters = collect_checked_filters(&rows_for_search.borrow());
+            let base_filters = base_for_search.borrow().collect();
+            on_search(item, filters, base_filters);
+        });
+
+        Self {
+            root,
+            icon_image,
+            icon_placeholder,
+            item_meta_box,
+            base_controls,
+            affixes_box,
+            affix_rows,
+            current_item,
+            status_label,
+            results_box,
+            results_scroll,
+            open_web_btn,
+            last_web_url,
+        }
+    }
+
+    pub fn widget(&self) -> &GtkBox {
+        &self.root
+    }
+
+    pub fn load_item(&self, item: ParsedItem) {
+        self.clear_icon();
+        self.clear_results();
+        *self.last_web_url.borrow_mut() = None;
+        self.open_web_btn.set_sensitive(false);
+        clear_box(&self.item_meta_box);
+        clear_box(&self.affixes_box);
+
+        // Populate item name/base and configurable Item Level / Required Level next to icon.
+        let primary_name = item
+            .name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&item.base_type);
+        let name_label = Label::builder()
+            .label(primary_name)
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        name_label.add_css_class("poe2-item-meta-name");
+        self.item_meta_box.append(&name_label);
+
+        if item
+            .name
+            .as_deref()
+            .is_some_and(|n| !n.is_empty() && n != item.base_type)
+            && !item.base_type.is_empty()
+        {
+            let base_label = Label::builder()
+                .label(&item.base_type)
+                .xalign(0.0)
+                .wrap(true)
+                .build();
+            base_label.add_css_class("poe2-item-meta-base");
+            self.item_meta_box.append(&base_label);
+        }
+
+        let mut controls = BasePropertyControls::default();
+
+        if !item.base_type.is_empty() {
+            let match_base_check = CheckButton::with_label(&format!("Match Base ({})", item.base_type));
+            match_base_check.set_active(item.rarity == ItemRarity::Unique);
+            match_base_check.add_css_class("poe2-affix-label");
+            self.item_meta_box.append(&match_base_check);
+            controls.match_base = Some(match_base_check);
+        }
+
+        controls.item_level = item.item_level.map(|ilvl| {
+            let (row, ctrl) = build_numeric_row("Item Level", &ilvl.to_string());
+            self.item_meta_box.append(&row);
+            ctrl
+        });
+
+        controls.required_level = item.required_level.map(|req_lvl| {
+            let (row, ctrl) = build_numeric_row("Req. Level", &req_lvl.to_string());
+            self.item_meta_box.append(&row);
+            ctrl
+        });
+
+        // Base item properties (armour/evasion/ES/block/spirit/weapon DPS/sockets/quality/gem level).
+        let props = &item.properties;
+        controls.armour = props.armour.map(|v| append_prop_row(&self.affixes_box, "Armour", &v.to_string()));
+        controls.evasion = props.evasion.map(|v| append_prop_row(&self.affixes_box, "Evasion", &v.to_string()));
+        controls.energy_shield = props.energy_shield.map(|v| append_prop_row(&self.affixes_box, "Energy Shield", &v.to_string()));
+        controls.block_chance = props.block_chance.map(|v| append_prop_row(&self.affixes_box, "Block Chance %", &v.to_string()));
+        controls.spirit = props.spirit.map(|v| append_prop_row(&self.affixes_box, "Spirit", &v.to_string()));
+        controls.total_dps = props.total_dps.map(|v| append_prop_row(&self.affixes_box, "Total DPS", &format_number(v)));
+        controls.physical_dps = props.physical_dps.map(|v| append_prop_row(&self.affixes_box, "Physical DPS", &format_number(v)));
+        controls.elemental_dps = props.elemental_dps.map(|v| append_prop_row(&self.affixes_box, "Elemental DPS", &format_number(v)));
+        controls.attacks_per_second = props.attacks_per_second.map(|v| append_prop_row(&self.affixes_box, "Attacks / Sec", &format_number(v)));
+        controls.crit_chance = props.crit_chance.map(|v| append_prop_row(&self.affixes_box, "Crit Chance %", &format_number(v)));
+        controls.sockets = props.sockets.map(|v| append_prop_row(&self.affixes_box, "Augment Sockets", &v.to_string()));
+        controls.quality = props.quality.map(|v| append_prop_row(&self.affixes_box, "Quality %", &v.to_string()));
+        controls.gem_level = props.gem_level.map(|v| append_prop_row(&self.affixes_box, "Gem Level", &v.to_string()));
+        controls.waystone_tier = props.waystone_tier.map(|v| append_prop_row(&self.affixes_box, "Waystone Tier", &v.to_string()));
+
+        *self.base_controls.borrow_mut() = controls;
+
+        // Group affixes into visibly separated sections with centered titles.
+        let sections: [(&str, AffixSlot); 6] = [
+            ("Implicits", AffixSlot::Implicit),
+            ("Enchants", AffixSlot::Enchant),
+            ("Runes", AffixSlot::Rune),
+            ("Prefixes", AffixSlot::Prefix),
+            ("Suffixes", AffixSlot::Suffix),
+            ("Modifiers", AffixSlot::Other),
+        ];
+
+        let mut rows = Vec::with_capacity(item.affixes.len());
+        for (title, slot) in sections {
+            let group: Vec<&ParsedAffix> = item
+                .affixes
+                .iter()
+                .filter(|affix| affix.slot == slot)
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+
+            self.affixes_box.append(&build_section_divider(title));
+            for affix in group {
+                let (row_box, control) = build_affix_row(affix);
+                self.affixes_box.append(&row_box);
+                rows.push(control);
+            }
+        }
+
+        if rows.is_empty() {
+            let empty = Label::builder()
+                .label("No rollable affixes parsed; search matches base item.")
+                .xalign(0.0)
+                .wrap(true)
+                .build();
+            empty.add_css_class("poe2-overlay-hint");
+            self.affixes_box.append(&empty);
+        }
+
+        *self.affix_rows.borrow_mut() = rows;
+        *self.current_item.borrow_mut() = Some(item);
+        self.set_status("Ready. Toggle affixes and click Search.", false);
+    }
+
+    pub fn set_icon_bytes(&self, bytes: &[u8]) {
+        let gbytes = glib::Bytes::from(bytes);
+        if let Ok(texture) = gdk::Texture::from_bytes(&gbytes) {
+            self.icon_image.set_paintable(Some(&texture));
+            self.icon_image.set_visible(true);
+            self.icon_placeholder.set_visible(false);
+        }
+    }
+
+    pub fn clear_icon(&self) {
+        self.icon_image.set_paintable(Option::<&gdk::Texture>::None);
+        self.icon_image.set_visible(false);
+        self.icon_placeholder.set_visible(true);
+    }
+
+    pub fn set_status(&self, message: &str, is_error: bool) {
+        self.status_label.remove_css_class("poe2-overlay-hint");
+        self.status_label.remove_css_class("poe2-settings-status-err");
+        if is_error {
+            self.status_label.add_css_class("poe2-settings-status-err");
+        } else {
+            self.status_label.add_css_class("poe2-overlay-hint");
+        }
+        self.status_label.set_text(message);
+    }
+
+    pub fn show_results(
+        &self,
+        result: &TradeSearchResult,
+        currency_icons: &HashMap<String, Vec<u8>>,
+    ) {
+        self.clear_results();
+        self.results_scroll.vadjustment().set_value(0.0);
+
+        if !result.query_id.is_empty() && !result.league.is_empty() {
+            let url = trade_website_url(&result.league, &result.query_id);
+            *self.last_web_url.borrow_mut() = Some(url);
+            self.open_web_btn.set_sensitive(true);
+        } else {
+            *self.last_web_url.borrow_mut() = None;
+            self.open_web_btn.set_sensitive(false);
+        }
+
+        let mut summary = format!(
+            "{} matches in {} (showing {})",
+            result.total,
+            result.league,
+            result.listings.len()
+        );
+        if result.unmatched_filters > 0 {
+            summary.push_str(&format!(
+                " - {} stat(s) unmatched",
+                result.unmatched_filters
+            ));
+        }
+        self.set_status(&summary, false);
+
+        if result.listings.is_empty() {
+            let empty = Label::builder()
+                .label("No matching listings found.")
+                .xalign(0.0)
+                .build();
+            empty.add_css_class("poe2-overlay-hint");
+            self.results_box.append(&empty);
+            return;
+        }
+
+        let mut decoded_icons: HashMap<String, gdk::Texture> = HashMap::new();
+        for (currency_id, bytes) in currency_icons {
+            let gbytes = glib::Bytes::from(bytes.as_slice());
+            if let Ok(texture) = gdk::Texture::from_bytes(&gbytes) {
+                decoded_icons.insert(currency_id.clone(), texture);
+            }
+        }
+
+        for listing in &result.listings {
+            let row = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(10)
+                .build();
+            row.add_css_class("poe2-listing-row");
+
+            let price_box = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(5)
+                .valign(Align::Center)
+                .width_request(76)
+                .build();
+
+            let currency_key = listing.price_currency.to_ascii_lowercase();
+            if let Some(texture) = decoded_icons.get(&currency_key) {
+                let currency_img = Image::builder()
+                    .pixel_size(CURRENCY_ICON_PIXEL_SIZE)
+                    .tooltip_text(&listing.price_currency)
+                    .valign(Align::Center)
+                    .build();
+                currency_img.set_paintable(Some(texture));
+
+                let amount_label = Label::builder()
+                    .label(&format_number(listing.price_amount))
+                    .xalign(0.0)
+                    .build();
+                amount_label.add_css_class("poe2-listing-price");
+
+                price_box.append(&currency_img);
+                price_box.append(&amount_label);
+            } else {
+                let fallback_label = Label::builder()
+                    .label(&format!(
+                        "{} {}",
+                        format_number(listing.price_amount),
+                        listing.price_currency
+                    ))
+                    .xalign(0.0)
+                    .build();
+                fallback_label.add_css_class("poe2-listing-price");
+                price_box.append(&fallback_label);
+            }
+
+            let info_col = GtkBox::builder()
+                .orientation(Orientation::Vertical)
+                .spacing(1)
+                .hexpand(true)
+                .build();
+
+            let name_label = Label::builder()
+                .label(&listing.item_name)
+                .xalign(0.0)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .build();
+            name_label.add_css_class("poe2-listing-name");
+
+            let ilvl_text = listing
+                .ilvl
+                .map(|v| format!("iLvl {v} | "))
+                .unwrap_or_default();
+            let meta_label = Label::builder()
+                .label(&format!("{ilvl_text}@{}", listing.seller))
+                .xalign(0.0)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .build();
+            meta_label.add_css_class("poe2-listing-meta");
+
+            info_col.append(&name_label);
+            info_col.append(&meta_label);
+
+            row.append(&price_box);
+            row.append(&info_col);
+            self.results_box.append(&row);
+        }
+    }
+
+    pub fn clear_results(&self) {
+        clear_box(&self.results_box);
+    }
+}
+
+fn append_prop_row(container: &GtkBox, label_text: &str, default_value: &str) -> LevelFilterControl {
+    let (row, ctrl) = build_numeric_row(label_text, default_value);
+    container.append(&row);
+    ctrl
+}
+
+fn build_numeric_row(label_text: &str, default_value: &str) -> (GtkBox, LevelFilterControl) {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    row.add_css_class("poe2-affix-row");
+
+    let check = CheckButton::new();
+    check.set_active(false);
+
+    let label = Label::builder()
+        .label(label_text)
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    label.add_css_class("poe2-affix-label");
+
+    let min_entry = Entry::builder()
+        .placeholder_text("min")
+        .text(default_value)
+        .width_chars(4)
+        .max_width_chars(6)
+        .build();
+    min_entry.add_css_class("poe2-bound-entry");
+
+    let max_entry = Entry::builder()
+        .placeholder_text("max")
+        .width_chars(4)
+        .max_width_chars(6)
+        .build();
+    max_entry.add_css_class("poe2-bound-entry");
+
+    row.append(&check);
+    row.append(&label);
+    row.append(&min_entry);
+    row.append(&max_entry);
+
+    (
+        row,
+        LevelFilterControl {
+            check,
+            min_entry,
+            max_entry,
+        },
+    )
+}
+
+fn build_section_divider(title: &str) -> GtkBox {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .margin_top(4)
+        .margin_bottom(2)
+        .build();
+
+    let left_line = Separator::new(Orientation::Horizontal);
+    left_line.set_hexpand(true);
+    left_line.set_valign(Align::Center);
+    left_line.add_css_class("poe2-section-divider-line");
+
+    let label = Label::builder()
+        .label(title)
+        .valign(Align::Center)
+        .build();
+    label.add_css_class("poe2-section-divider-label");
+
+    let right_line = Separator::new(Orientation::Horizontal);
+    right_line.set_hexpand(true);
+    right_line.set_valign(Align::Center);
+    right_line.add_css_class("poe2-section-divider-line");
+
+    row.append(&left_line);
+    row.append(&label);
+    row.append(&right_line);
+    row
+}
+
+fn build_affix_row(affix: &ParsedAffix) -> (GtkBox, AffixRowControl) {
+    let row_box = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    row_box.add_css_class("poe2-affix-row");
+
+    let check = CheckButton::new();
+    check.set_active(false);
+    row_box.append(&check);
+
+    if let Some(tier) = affix.tier {
+        let badge = Label::builder().label(&format!("T{tier}")).build();
+        badge.add_css_class("poe2-tier-badge");
+        row_box.append(&badge);
+    }
+
+    let text_label = Label::builder()
+        .label(&affix.display_text)
+        .xalign(0.0)
+        .hexpand(true)
+        .wrap(true)
+        .build();
+    text_label.add_css_class("poe2-affix-label");
+
+    let min_entry = Entry::builder()
+        .placeholder_text("min")
+        .width_chars(4)
+        .max_width_chars(6)
+        .build();
+    min_entry.add_css_class("poe2-bound-entry");
+    if let Some(min_val) = affix.default_min {
+        min_entry.set_text(&format_number(min_val));
+    }
+
+    let max_entry = Entry::builder()
+        .placeholder_text("max")
+        .width_chars(4)
+        .max_width_chars(6)
+        .build();
+    max_entry.add_css_class("poe2-bound-entry");
+    if let Some(max_val) = affix.default_max {
+        max_entry.set_text(&format_number(max_val));
+    }
+
+    row_box.append(&text_label);
+    row_box.append(&min_entry);
+    row_box.append(&max_entry);
+
+    (
+        row_box,
+        AffixRowControl {
+            kind: affix.kind,
+            stat_template: affix.stat_template.clone(),
+            check,
+            min_entry,
+            max_entry,
+        },
+    )
+}
+
+fn collect_checked_filters(rows: &[AffixRowControl]) -> Vec<AffixFilter> {
+    rows.iter()
+        .filter(|row| row.check.is_active())
+        .map(|row| AffixFilter {
+            kind: row.kind,
+            stat_template: row.stat_template.clone(),
+            min: parse_opt_f64(&row.min_entry.text()),
+            max: parse_opt_f64(&row.max_entry.text()),
+        })
+        .collect()
+}
+
+fn parse_opt_f64(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<f64>().ok()
+}
+
+fn parse_opt_u32(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<u32>().ok()
+}
+
+fn format_number(value: f64) -> String {
+    if (value.fract()).abs() < 1e-6 {
+        format!("{}", value.round() as i64)
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+fn clear_box(container: &GtkBox) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+}

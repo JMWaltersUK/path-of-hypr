@@ -1,0 +1,1568 @@
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tracing::{debug, warn};
+
+use crate::config::{TradeConfig, TradeStatus};
+use crate::parser::{AffixKind, ItemRarity, ParsedItem};
+use crate::rate_limit::{POLICY_FETCH, POLICY_SEARCH, RateLimiter};
+
+const TRADE2_BASE_URL: &str = "https://www.pathofexile.com/api/trade2";
+const TRADE2_WEB_BASE_URL: &str = "https://www.pathofexile.com/trade2/search/poe2";
+const POECDN_ORIGIN: &str = "https://web.poecdn.com";
+const METADATA_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+const METADATA_CACHE_FILE: &str = "trade2_metadata.json";
+const ICON_CACHE_DIR: &str = "icons";
+
+#[derive(Debug, Error)]
+pub enum TradeError {
+    #[error("rate limit guard active: wait {wait_secs}s")]
+    RateLimited { wait_secs: u64 },
+    #[error("no Path of Exile 2 league selected or loaded")]
+    MissingLeague,
+    #[error("HTTP request failed: {0}")]
+    Http(String),
+    #[error("trade API returned HTTP {status}: {message}")]
+    ApiStatus { status: u16, message: String },
+    #[error("failed to parse trade API JSON: {0}")]
+    Json(String),
+    #[error("could not match selected affix(es) to PoE 2 trade stats: {}", templates.join(", "))]
+    UnmatchedFilters { templates: Vec<String> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeagueInfo {
+    pub id: String,
+    #[serde(default)]
+    pub realm: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedTradeMetadata {
+    pub fetched_at_unix_secs: u64,
+    pub leagues: Vec<LeagueInfo>,
+    pub stat_groups: Vec<CachedStatGroup>,
+    pub currency_icons: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedStatGroup {
+    pub id: String,
+    pub entries: Vec<CachedStatEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedStatEntry {
+    pub id: String,
+    pub text: String,
+}
+
+impl CachedTradeMetadata {
+    pub fn is_fresh(&self) -> bool {
+        let now = unix_now_secs();
+        !self.leagues.is_empty()
+            && !self.stat_groups.is_empty()
+            && now.saturating_sub(self.fetched_at_unix_secs) < METADATA_CACHE_TTL_SECS
+    }
+
+    pub fn build_stat_index(&self) -> StatIndex {
+        let groups = self
+            .stat_groups
+            .iter()
+            .map(|g| StatGroup {
+                id: g.id.clone(),
+                entries: g
+                    .entries
+                    .iter()
+                    .map(|e| StatEntry {
+                        id: e.id.clone(),
+                        text: e.text.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        build_stat_index(groups)
+    }
+}
+
+pub fn cache_root_dir() -> Option<PathBuf> {
+    if let Some(xdg_cache) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg_cache).join("path-of-hypr"));
+    }
+    env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".cache").join("path-of-hypr"))
+}
+
+pub fn metadata_cache_path() -> Option<PathBuf> {
+    cache_root_dir().map(|dir| dir.join(METADATA_CACHE_FILE))
+}
+
+pub fn icon_cache_file_path(icon_key: &str) -> Option<PathBuf> {
+    let filename = sanitize_icon_cache_filename(icon_key);
+    if filename.is_empty() {
+        return None;
+    }
+    cache_root_dir().map(|dir| dir.join(ICON_CACHE_DIR).join(format!("{filename}.png")))
+}
+
+pub fn load_disk_icon_cache(icon_key: &str) -> Option<Vec<u8>> {
+    let path = icon_cache_file_path(icon_key)?;
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+pub fn save_disk_icon_cache(icon_key: &str, bytes: &[u8]) -> Result<(), TradeError> {
+    let Some(path) = icon_cache_file_path(icon_key) else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| TradeError::Http(err.to_string()))?;
+    }
+    fs::write(path, bytes).map_err(|err| TradeError::Http(err.to_string()))
+}
+
+pub fn sanitize_icon_cache_filename(icon_key: &str) -> String {
+    let mut out = String::with_capacity(icon_key.len());
+    for ch in icon_key.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+pub fn static_icon_slug(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut prev_dash = false;
+    for ch in label.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if ch == '\'' {
+            // PoE static slugs drop apostrophes (e.g. "Hunter's" -> "hunters").
+            continue;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+pub fn load_metadata_cache() -> Option<CachedTradeMetadata> {
+    let path = metadata_cache_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_metadata_cache(metadata: &CachedTradeMetadata) -> Result<(), TradeError> {
+    let Some(path) = metadata_cache_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| TradeError::Http(err.to_string()))?;
+    }
+    let json =
+        serde_json::to_string(metadata).map_err(|err| TradeError::Json(err.to_string()))?;
+    fs::write(path, json).map_err(|err| TradeError::Http(err.to_string()))
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl LeagueInfo {
+    pub fn display_name(&self) -> &str {
+        if self.text.is_empty() {
+            &self.id
+        } else {
+            &self.text
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct StatLookupBucket {
+    by_kind_and_text: HashMap<(AffixKind, String), String>,
+    by_text: HashMap<String, String>,
+}
+
+impl StatLookupBucket {
+    fn insert(&mut self, kind: Option<AffixKind>, key: String, id: &str) {
+        if let Some(kind) = kind {
+            self.by_kind_and_text
+                .entry((kind, key.clone()))
+                .or_insert_with(|| id.to_string());
+        }
+        self.by_text.entry(key).or_insert_with(|| id.to_string());
+    }
+
+    fn lookup(&self, kind: AffixKind, key: &str) -> Option<&str> {
+        self.by_kind_and_text
+            .get(&(kind, key.to_string()))
+            .or_else(|| self.by_text.get(key))
+            .map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatMatch<'a> {
+    pub id: &'a str,
+    pub negated: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StatIndex {
+    exact: StatLookupBucket,
+    sign_normalized: StatLookupBucket,
+    plural_normalized: StatLookupBucket,
+    scope_normalized: StatLookupBucket,
+}
+
+impl StatIndex {
+    pub fn insert(&mut self, kind: Option<AffixKind>, text: &str, id: &str) {
+        let exact_key = normalize_stat_text(text);
+        let sign_key = normalize_stat_sign(&exact_key);
+        let plural_key = normalize_stat_plural(&sign_key);
+        let scope_key = normalize_stat_scope(&plural_key);
+
+        self.exact.insert(kind, exact_key, id);
+        self.sign_normalized.insert(kind, sign_key, id);
+        self.plural_normalized.insert(kind, plural_key, id);
+        self.scope_normalized.insert(kind, scope_key, id);
+    }
+
+    pub fn lookup(&self, kind: AffixKind, template: &str) -> Option<StatMatch<'_>> {
+        if let Some(id) = self.lookup_direct(kind, template) {
+            return Some(StatMatch { id, negated: false });
+        }
+
+        let inverted = invert_stat_polarity(template)?;
+        self.lookup_direct(kind, &inverted)
+            .map(|id| StatMatch { id, negated: true })
+    }
+
+    fn lookup_direct(&self, kind: AffixKind, template: &str) -> Option<&str> {
+        let exact_key = normalize_stat_text(template);
+        if let Some(id) = self.exact.lookup(kind, &exact_key) {
+            return Some(id);
+        }
+
+        let sign_key = normalize_stat_sign(&exact_key);
+        if let Some(id) = self.sign_normalized.lookup(kind, &sign_key) {
+            return Some(id);
+        }
+
+        let plural_key = normalize_stat_plural(&sign_key);
+        if let Some(id) = self.plural_normalized.lookup(kind, &plural_key) {
+            return Some(id);
+        }
+
+        let scope_key = normalize_stat_scope(&plural_key);
+        self.scope_normalized.lookup(kind, &scope_key)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AffixFilter {
+    pub kind: AffixKind,
+    pub stat_template: String,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NumericBounds {
+    pub min: Option<u32>,
+    pub max: Option<u32>,
+}
+
+impl NumericBounds {
+    pub fn is_empty(self) -> bool {
+        self.min.is_none() && self.max.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FloatBounds {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+impl FloatBounds {
+    pub fn is_empty(self) -> bool {
+        self.min.is_none() && self.max.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaseSearchFilters {
+    pub match_base: bool,
+    pub item_level: Option<NumericBounds>,
+    pub required_level: Option<NumericBounds>,
+    pub quality: Option<NumericBounds>,
+    pub armour: Option<NumericBounds>,
+    pub evasion: Option<NumericBounds>,
+    pub energy_shield: Option<NumericBounds>,
+    pub block_chance: Option<NumericBounds>,
+    pub spirit: Option<NumericBounds>,
+    pub physical_dps: Option<FloatBounds>,
+    pub elemental_dps: Option<FloatBounds>,
+    pub total_dps: Option<FloatBounds>,
+    pub attacks_per_second: Option<FloatBounds>,
+    pub crit_chance: Option<FloatBounds>,
+    pub sockets: Option<NumericBounds>,
+    pub gem_level: Option<NumericBounds>,
+    pub waystone_tier: Option<NumericBounds>,
+}
+
+impl Default for BaseSearchFilters {
+    fn default() -> Self {
+        Self {
+            match_base: true,
+            item_level: None,
+            required_level: None,
+            quality: None,
+            armour: None,
+            evasion: None,
+            energy_shield: None,
+            block_chance: None,
+            spirit: None,
+            physical_dps: None,
+            elemental_dps: None,
+            total_dps: None,
+            attacks_per_second: None,
+            crit_chance: None,
+            sockets: None,
+            gem_level: None,
+            waystone_tier: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeListing {
+    pub price_amount: f64,
+    pub price_currency: String,
+    pub seller: String,
+    pub indexed: String,
+    pub item_name: String,
+    pub item_icon: Option<String>,
+    pub ilvl: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeSearchResult {
+    pub total: u64,
+    pub query_id: String,
+    pub league: String,
+    pub listings: Vec<TradeListing>,
+    pub item_icon: Option<String>,
+    pub unmatched_filters: usize,
+}
+
+pub struct TradeClient {
+    agent: ureq::Agent,
+    limiter: Arc<RateLimiter>,
+    icon_cache: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl TradeClient {
+    pub fn new(config: &TradeConfig, limiter: Arc<RateLimiter>) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_millis(config.request_timeout_ms)))
+            .user_agent(config.user_agent.clone())
+            .http_status_as_error(false)
+            .build()
+            .into();
+
+        Self {
+            agent,
+            limiter,
+            icon_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn fetch_leagues(&self) -> Result<Vec<LeagueInfo>, TradeError> {
+        let url = format!("{TRADE2_BASE_URL}/data/leagues");
+        let mut response = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(|err| TradeError::Http(err.to_string()))?;
+
+        let status = response.status().as_u16();
+        if status == 429 {
+            self.sync_rate_headers(&response, "trade-data-request-limit");
+            return Err(TradeError::RateLimited {
+                wait_secs: parse_retry_after(&response).unwrap_or(10),
+            });
+        }
+        if status != 200 {
+            return Err(TradeError::ApiStatus {
+                status,
+                message: read_error_body(&mut response),
+            });
+        }
+
+        let payload: LeaguesResponse = response
+            .body_mut()
+            .read_json()
+            .map_err(|err| TradeError::Json(err.to_string()))?;
+
+        let poe2_only: Vec<LeagueInfo> = payload
+            .result
+            .iter()
+            .filter(|league| league.realm.eq_ignore_ascii_case("poe2"))
+            .cloned()
+            .collect();
+
+        if !poe2_only.is_empty() {
+            Ok(poe2_only)
+        } else {
+            Ok(payload.result)
+        }
+    }
+
+    pub fn fetch_stats_raw(&self) -> Result<Vec<CachedStatGroup>, TradeError> {
+        let url = format!("{TRADE2_BASE_URL}/data/stats");
+        let mut response = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(|err| TradeError::Http(err.to_string()))?;
+
+        let status = response.status().as_u16();
+        if status == 429 {
+            self.sync_rate_headers(&response, "trade-data-request-limit");
+            return Err(TradeError::RateLimited {
+                wait_secs: parse_retry_after(&response).unwrap_or(10),
+            });
+        }
+        if status != 200 {
+            return Err(TradeError::ApiStatus {
+                status,
+                message: read_error_body(&mut response),
+            });
+        }
+
+        let payload: StatsResponse = response
+            .body_mut()
+            .read_json()
+            .map_err(|err| TradeError::Json(err.to_string()))?;
+
+        Ok(payload
+            .result
+            .into_iter()
+            .map(|g| CachedStatGroup {
+                id: g.id,
+                entries: g
+                    .entries
+                    .into_iter()
+                    .map(|e| CachedStatEntry {
+                        id: e.id,
+                        text: e.text,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    pub fn fetch_currency_icons(&self) -> Result<HashMap<String, String>, TradeError> {
+        let url = format!("{TRADE2_BASE_URL}/data/static");
+        let mut response = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(|err| TradeError::Http(err.to_string()))?;
+
+        let status = response.status().as_u16();
+        if status == 429 {
+            self.sync_rate_headers(&response, "trade-data-request-limit");
+            return Err(TradeError::RateLimited {
+                wait_secs: parse_retry_after(&response).unwrap_or(10),
+            });
+        }
+        if status != 200 {
+            return Err(TradeError::ApiStatus {
+                status,
+                message: read_error_body(&mut response),
+            });
+        }
+
+        let payload: StaticDataResponse = response
+            .body_mut()
+            .read_json()
+            .map_err(|err| TradeError::Json(err.to_string()))?;
+
+        Ok(build_currency_icon_map(payload.result))
+    }
+
+    pub fn fetch_all_metadata(&self) -> Result<CachedTradeMetadata, TradeError> {
+        let leagues = self.fetch_leagues()?;
+        std::thread::sleep(Duration::from_millis(250));
+        let stat_groups = self.fetch_stats_raw()?;
+        std::thread::sleep(Duration::from_millis(250));
+        let currency_icons = self.fetch_currency_icons()?;
+
+        Ok(CachedTradeMetadata {
+            fetched_at_unix_secs: unix_now_secs(),
+            leagues,
+            stat_groups,
+            currency_icons,
+        })
+    }
+
+    pub fn search_and_fetch(
+        &self,
+        league: &str,
+        item: &ParsedItem,
+        filters: &[AffixFilter],
+        base_filters: &BaseSearchFilters,
+        stat_index: &StatIndex,
+        max_listings: usize,
+        status: TradeStatus,
+    ) -> Result<TradeSearchResult, TradeError> {
+        let league_trimmed = league.trim();
+        if league_trimmed.is_empty() {
+            return Err(TradeError::MissingLeague);
+        }
+
+        let (payload, unmatched_templates) =
+            build_search_payload(item, filters, base_filters, stat_index, status);
+        let unmatched_filters = unmatched_templates.len();
+        if !filters.is_empty() && unmatched_filters == filters.len() {
+            return Err(TradeError::UnmatchedFilters {
+                templates: unmatched_templates,
+            });
+        }
+
+        // Ensure both search and fetch policies have headroom before spending a search request.
+        self.limiter
+            .check_available(POLICY_FETCH)
+            .map_err(|blocked| TradeError::RateLimited {
+                wait_secs: blocked.wait_secs,
+            })?;
+        self.acquire_slot(POLICY_SEARCH)?;
+        let search_url = format!(
+            "{TRADE2_BASE_URL}/search/poe2/{}",
+            encode_url_segment(league_trimmed)
+        );
+
+        let mut search_resp = self
+            .agent
+            .post(&search_url)
+            .send_json(&payload)
+            .map_err(|err| TradeError::Http(err.to_string()))?;
+        self.sync_rate_headers(&search_resp, POLICY_SEARCH);
+
+        let search_status = search_resp.status().as_u16();
+        if search_status == 429 {
+            return Err(TradeError::RateLimited {
+                wait_secs: parse_retry_after(&search_resp).unwrap_or(10),
+            });
+        }
+        if search_status != 200 {
+            return Err(TradeError::ApiStatus {
+                status: search_status,
+                message: read_error_body(&mut search_resp),
+            });
+        }
+
+        let search_body: SearchResponse = search_resp
+            .body_mut()
+            .read_json()
+            .map_err(|err| TradeError::Json(err.to_string()))?;
+
+        let batch_size = max_listings.clamp(1, 10);
+        let batch_ids: Vec<&str> = search_body
+            .result
+            .iter()
+            .take(batch_size)
+            .map(String::as_str)
+            .collect();
+
+        if batch_ids.is_empty() {
+            return Ok(TradeSearchResult {
+                total: search_body.total,
+                query_id: search_body.id,
+                league: league_trimmed.to_string(),
+                listings: Vec::new(),
+                item_icon: None,
+                unmatched_filters,
+            });
+        }
+
+        self.acquire_slot(POLICY_FETCH)?;
+
+        let fetch_url = format!(
+            "{TRADE2_BASE_URL}/fetch/{}?query={}&realm=poe2",
+            batch_ids.join(","),
+            encode_url_segment(&search_body.id)
+        );
+
+        let mut fetch_resp = self
+            .agent
+            .get(&fetch_url)
+            .call()
+            .map_err(|err| TradeError::Http(err.to_string()))?;
+        self.sync_rate_headers(&fetch_resp, POLICY_FETCH);
+
+        let fetch_status = fetch_resp.status().as_u16();
+        if fetch_status == 429 {
+            return Err(TradeError::RateLimited {
+                wait_secs: parse_retry_after(&fetch_resp).unwrap_or(10),
+            });
+        }
+        if fetch_status != 200 {
+            return Err(TradeError::ApiStatus {
+                status: fetch_status,
+                message: read_error_body(&mut fetch_resp),
+            });
+        }
+
+        let fetch_body: FetchResponse = fetch_resp
+            .body_mut()
+            .read_json()
+            .map_err(|err| TradeError::Json(err.to_string()))?;
+
+        let mut item_icon: Option<String> = None;
+        let mut listings = Vec::new();
+        for entry in fetch_body.result.into_iter().flatten() {
+            if item_icon.is_none() {
+                item_icon = entry.item.icon.clone();
+            }
+            if let Some(price) = entry.listing.price {
+                let item_name = if !entry.item.name.is_empty() {
+                    format!("{} ({})", entry.item.name, entry.item.type_line)
+                } else {
+                    entry.item.type_line
+                };
+                listings.push(TradeListing {
+                    price_amount: price.amount,
+                    price_currency: price.currency,
+                    seller: entry.listing.account.name,
+                    indexed: entry.listing.indexed,
+                    item_name,
+                    item_icon: entry.item.icon,
+                    ilvl: entry.item.ilvl,
+                });
+            }
+        }
+
+        Ok(TradeSearchResult {
+            total: search_body.total,
+            query_id: search_body.id,
+            league: league_trimmed.to_string(),
+            listings,
+            item_icon,
+            unmatched_filters,
+        })
+    }
+
+    pub fn fetch_icon_bytes(&self, url: &str) -> Result<Vec<u8>, TradeError> {
+        if let Ok(cache) = self.icon_cache.lock()
+            && let Some(bytes) = cache.get(url)
+        {
+            return Ok(bytes.clone());
+        }
+
+        let mut response = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|err| TradeError::Http(err.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(TradeError::ApiStatus {
+                status,
+                message: format!("icon fetch returned HTTP {status}"),
+            });
+        }
+
+        let bytes = response
+            .body_mut()
+            .read_to_vec()
+            .map_err(|err| TradeError::Http(err.to_string()))?;
+
+        if let Ok(mut cache) = self.icon_cache.lock() {
+            cache.insert(url.to_string(), bytes.clone());
+        }
+        Ok(bytes)
+    }
+
+    fn acquire_slot(&self, policy: &str) -> Result<(), TradeError> {
+        self.limiter
+            .try_acquire(policy)
+            .map(|_| ())
+            .map_err(|blocked| TradeError::RateLimited {
+                wait_secs: blocked.wait_secs,
+            })
+    }
+
+    fn sync_rate_headers(&self, response: &ureq::http::Response<ureq::Body>, fallback_policy: &str) {
+        let headers = response.headers();
+        let policy = headers
+            .get("x-rate-limit-policy")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_policy);
+
+        let rules_csv = headers
+            .get("x-rate-limit-rules")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("Ip,Account");
+
+        let mut rule_pairs: Vec<(String, String)> = Vec::new();
+        for rule in rules_csv.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+            let lower = rule.to_ascii_lowercase();
+            let limit_name = format!("x-rate-limit-{lower}");
+            let state_name = format!("x-rate-limit-{lower}-state");
+            if let (Some(limit_val), Some(state_val)) = (
+                headers.get(limit_name.as_str()).and_then(|v| v.to_str().ok()),
+                headers.get(state_name.as_str()).and_then(|v| v.to_str().ok()),
+            ) {
+                rule_pairs.push((limit_val.to_string(), state_val.to_string()));
+            }
+        }
+
+        let borrowed: Vec<(&str, &str)> = rule_pairs
+            .iter()
+            .map(|(l, s)| (l.as_str(), s.as_str()))
+            .collect();
+        let retry_after = parse_retry_after(response);
+
+        self.limiter
+            .update_policy_from_headers(policy, &borrowed, retry_after);
+    }
+}
+
+fn parse_retry_after(response: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn read_error_body(response: &mut ureq::http::Response<ureq::Body>) -> String {
+    response
+        .body_mut()
+        .read_to_string()
+        .unwrap_or_else(|_| "unknown error".to_string())
+}
+
+pub fn normalize_stat_text(text: &str) -> String {
+    text.trim()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn normalize_stat_sign(normalized: &str) -> String {
+    normalized.replace("+#", "#").replace("-#", "#")
+}
+
+fn normalize_stat_plural(normalized: &str) -> String {
+    normalized
+        .split_whitespace()
+        .map(|word| {
+            if word.len() > 3 && word.ends_with('s') && !word.ends_with("ss") {
+                &word[..word.len() - 1]
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalize_stat_scope(normalized: &str) -> String {
+    let trimmed = normalized
+        .strip_suffix(" (local)")
+        .or_else(|| normalized.strip_suffix(" (global)"))
+        .unwrap_or(normalized);
+    trimmed.trim_end().to_string()
+}
+
+fn invert_stat_polarity(template: &str) -> Option<String> {
+    let mut changed = false;
+    let swapped: Vec<&str> = template
+        .split_whitespace()
+        .map(|word| {
+            let replacement = match word.to_ascii_lowercase().as_str() {
+                "reduced" => Some("increased"),
+                "increased" => Some("reduced"),
+                "less" => Some("more"),
+                "more" => Some("less"),
+                "slower" => Some("faster"),
+                "faster" => Some("slower"),
+                "shorter" => Some("longer"),
+                "longer" => Some("shorter"),
+                _ => None,
+            };
+            if let Some(alt) = replacement {
+                changed = true;
+                alt
+            } else {
+                word
+            }
+        })
+        .collect();
+
+    if changed {
+        Some(swapped.join(" "))
+    } else {
+        None
+    }
+}
+
+pub fn trade_website_url(league: &str, query_id: &str) -> String {
+    format!(
+        "{TRADE2_WEB_BASE_URL}/{}/{}",
+        encode_url_segment(league.trim()),
+        encode_url_segment(query_id.trim())
+    )
+}
+
+pub fn encode_url_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+pub fn item_class_to_trade_category(item_class: &str) -> Option<&'static str> {
+    match item_class.trim().to_ascii_lowercase().as_str() {
+        "body armours" => Some("armour.chest"),
+        "helmets" => Some("armour.helmet"),
+        "gloves" => Some("armour.gloves"),
+        "boots" => Some("armour.boots"),
+        "shields" => Some("armour.shield"),
+        "foci" => Some("armour.focus"),
+        "bucklers" => Some("armour.buckler"),
+        "quivers" => Some("armour.quiver"),
+        "rings" => Some("accessory.ring"),
+        "amulets" => Some("accessory.amulet"),
+        "belts" => Some("accessory.belt"),
+        "bows" => Some("weapon.bow"),
+        "crossbows" => Some("weapon.crossbow"),
+        "quarterstaves" => Some("weapon.warstaff"),
+        "staves" => Some("weapon.staff"),
+        "wands" => Some("weapon.wand"),
+        "sceptres" => Some("weapon.sceptre"),
+        "one hand maces" => Some("weapon.onemace"),
+        "two hand maces" => Some("weapon.twomace"),
+        "one hand swords" => Some("weapon.onesword"),
+        "two hand swords" => Some("weapon.twosword"),
+        "one hand axes" => Some("weapon.oneaxe"),
+        "two hand axes" => Some("weapon.twoaxe"),
+        "daggers" => Some("weapon.dagger"),
+        "claws" => Some("weapon.claw"),
+        "spears" => Some("weapon.spear"),
+        "flails" => Some("weapon.flail"),
+        "talismans" => Some("weapon.talisman"),
+        "life flasks" => Some("flask.life"),
+        "mana flasks" => Some("flask.mana"),
+        "charms" => Some("flask.charm"),
+        "jewels" => Some("jewel"),
+        "skill gems" => Some("gem.activegem"),
+        "support gems" => Some("gem.supportgem"),
+        "meta gems" => Some("gem.metagem"),
+        "waystones" => Some("map.waystone"),
+        "tablets" => Some("map.tablet"),
+        "relics" => Some("sanctum.relic"),
+        _ => None,
+    }
+}
+
+pub fn build_search_payload(
+    item: &ParsedItem,
+    filters: &[AffixFilter],
+    base_filters: &BaseSearchFilters,
+    stat_index: &StatIndex,
+    status: TradeStatus,
+) -> (Value, Vec<String>) {
+    let mut query = serde_json::Map::new();
+    query.insert(
+        "status".to_string(),
+        json!({ "option": status.api_option() }),
+    );
+
+    if item.rarity == ItemRarity::Unique
+        && let Some(name) = &item.name
+        && !name.is_empty()
+    {
+        query.insert("name".to_string(), json!(name));
+    }
+
+    let mut type_filter_entries = serde_json::Map::new();
+    if base_filters.match_base || item.rarity == ItemRarity::Unique {
+        if !item.base_type.is_empty() {
+            query.insert("type".to_string(), json!(item.base_type));
+        }
+    } else if let Some(category) = item_class_to_trade_category(&item.item_class) {
+        type_filter_entries.insert("category".to_string(), json!({ "option": category }));
+    } else if !item.base_type.is_empty() {
+        query.insert("type".to_string(), json!(item.base_type));
+    }
+
+    if let Some(bounds) = base_filters.item_level
+        && !bounds.is_empty()
+    {
+        type_filter_entries.insert("ilvl".to_string(), numeric_bounds_json(bounds));
+    }
+    if let Some(bounds) = base_filters.quality
+        && !bounds.is_empty()
+    {
+        type_filter_entries.insert("quality".to_string(), numeric_bounds_json(bounds));
+    }
+
+    let mut equip_entries = serde_json::Map::new();
+    insert_u32_filter(&mut equip_entries, "ar", base_filters.armour);
+    insert_u32_filter(&mut equip_entries, "ev", base_filters.evasion);
+    insert_u32_filter(&mut equip_entries, "es", base_filters.energy_shield);
+    insert_u32_filter(&mut equip_entries, "block", base_filters.block_chance);
+    insert_u32_filter(&mut equip_entries, "spirit", base_filters.spirit);
+    insert_u32_filter(&mut equip_entries, "rune_sockets", base_filters.sockets);
+    insert_f64_filter(&mut equip_entries, "pdps", base_filters.physical_dps);
+    insert_f64_filter(&mut equip_entries, "edps", base_filters.elemental_dps);
+    insert_f64_filter(&mut equip_entries, "dps", base_filters.total_dps);
+    insert_f64_filter(&mut equip_entries, "aps", base_filters.attacks_per_second);
+    insert_f64_filter(&mut equip_entries, "crit", base_filters.crit_chance);
+
+    let mut req_entries = serde_json::Map::new();
+    insert_u32_filter(&mut req_entries, "lvl", base_filters.required_level);
+
+    let mut misc_entries = serde_json::Map::new();
+    insert_u32_filter(&mut misc_entries, "gem_level", base_filters.gem_level);
+
+    let mut map_entries = serde_json::Map::new();
+    insert_u32_filter(&mut map_entries, "map_tier", base_filters.waystone_tier);
+
+    let mut query_filters = serde_json::Map::new();
+    if !type_filter_entries.is_empty() {
+        query_filters.insert(
+            "type_filters".to_string(),
+            json!({ "filters": Value::Object(type_filter_entries) }),
+        );
+    }
+    if !equip_entries.is_empty() {
+        query_filters.insert(
+            "equipment_filters".to_string(),
+            json!({ "filters": Value::Object(equip_entries) }),
+        );
+    }
+    if !req_entries.is_empty() {
+        query_filters.insert(
+            "req_filters".to_string(),
+            json!({ "filters": Value::Object(req_entries) }),
+        );
+    }
+    if !misc_entries.is_empty() {
+        query_filters.insert(
+            "misc_filters".to_string(),
+            json!({ "filters": Value::Object(misc_entries) }),
+        );
+    }
+    if !map_entries.is_empty() {
+        query_filters.insert(
+            "map_filters".to_string(),
+            json!({ "filters": Value::Object(map_entries) }),
+        );
+    }
+    if !query_filters.is_empty() {
+        query.insert("filters".to_string(), Value::Object(query_filters));
+    }
+
+    let mut stat_filters = Vec::new();
+    let mut unmatched_templates = Vec::new();
+
+    for filter in filters {
+        let Some(matched) = stat_index.lookup(filter.kind, &filter.stat_template) else {
+            warn!(
+                kind = ?filter.kind,
+                stat_template = %filter.stat_template,
+                "checked affix did not match any PoE 2 trade stat"
+            );
+            unmatched_templates.push(filter.stat_template.clone());
+            continue;
+        };
+
+        let (api_min, api_max) = if matched.negated {
+            (filter.max.map(|v| -v), filter.min.map(|v| -v))
+        } else {
+            (filter.min, filter.max)
+        };
+
+        debug!(
+            kind = ?filter.kind,
+            stat_template = %filter.stat_template,
+            stat_id = %matched.id,
+            negated = matched.negated,
+            min = ?api_min,
+            max = ?api_max,
+            "matched affix to PoE 2 trade stat"
+        );
+
+        let mut value_obj = serde_json::Map::new();
+        if let Some(min) = api_min {
+            value_obj.insert("min".to_string(), json!(min));
+        }
+        if let Some(max) = api_max {
+            value_obj.insert("max".to_string(), json!(max));
+        }
+
+        stat_filters.push(json!({
+            "id": matched.id,
+            "value": Value::Object(value_obj),
+            "disabled": false
+        }));
+    }
+
+    query.insert(
+        "stats".to_string(),
+        json!([{
+            "type": "and",
+            "filters": stat_filters
+        }]),
+    );
+
+    (
+        json!({
+            "query": Value::Object(query),
+            "sort": { "price": "asc" }
+        }),
+        unmatched_templates,
+    )
+}
+
+fn insert_u32_filter(
+    map: &mut serde_json::Map<String, Value>,
+    key: &str,
+    bounds: Option<NumericBounds>,
+) {
+    if let Some(b) = bounds
+        && !b.is_empty()
+    {
+        map.insert(key.to_string(), numeric_bounds_json(b));
+    }
+}
+
+fn insert_f64_filter(
+    map: &mut serde_json::Map<String, Value>,
+    key: &str,
+    bounds: Option<FloatBounds>,
+) {
+    if let Some(b) = bounds
+        && !b.is_empty()
+    {
+        let mut obj = serde_json::Map::new();
+        if let Some(min) = b.min {
+            obj.insert("min".to_string(), json!(min));
+        }
+        if let Some(max) = b.max {
+            obj.insert("max".to_string(), json!(max));
+        }
+        map.insert(key.to_string(), Value::Object(obj));
+    }
+}
+
+fn numeric_bounds_json(bounds: NumericBounds) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(min) = bounds.min {
+        obj.insert("min".to_string(), json!(min));
+    }
+    if let Some(max) = bounds.max {
+        obj.insert("max".to_string(), json!(max));
+    }
+    Value::Object(obj)
+}
+
+fn build_stat_index(groups: Vec<StatGroup>) -> StatIndex {
+    let mut index = StatIndex::default();
+    for group in groups {
+        let group_kind = match group.id.to_ascii_lowercase().as_str() {
+            "implicit" => Some(AffixKind::Implicit),
+            "explicit" => Some(AffixKind::Explicit),
+            "enchant" => Some(AffixKind::Enchant),
+            "rune" => Some(AffixKind::Rune),
+            "fractured" => Some(AffixKind::Fractured),
+            "crafted" => Some(AffixKind::Crafted),
+            "desecrated" => Some(AffixKind::Desecrated),
+            "sanctum" => Some(AffixKind::Sanctum),
+            _ => None,
+        };
+
+        for entry in group.entries {
+            index.insert(group_kind, &entry.text, &entry.id);
+        }
+    }
+    index
+}
+
+pub fn resolve_poecdn_url(image_path: &str) -> Option<String> {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else if trimmed.starts_with('/') {
+        Some(format!("{POECDN_ORIGIN}{trimmed}"))
+    } else {
+        Some(format!("{POECDN_ORIGIN}/{trimmed}"))
+    }
+}
+
+fn build_currency_icon_map(groups: Vec<StaticGroup>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for group in groups {
+        for entry in group.entries {
+            if let Some(image) = entry.image.as_deref().and_then(resolve_poecdn_url) {
+                map.entry(entry.id.to_ascii_lowercase()).or_insert(image);
+            }
+        }
+    }
+    map
+}
+
+#[derive(Deserialize)]
+struct StaticDataResponse {
+    #[serde(default)]
+    result: Vec<StaticGroup>,
+}
+
+#[derive(Deserialize)]
+struct StaticGroup {
+    #[serde(default)]
+    entries: Vec<StaticEntry>,
+}
+
+#[derive(Deserialize)]
+struct StaticEntry {
+    id: String,
+    image: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LeaguesResponse {
+    #[serde(default)]
+    result: Vec<LeagueInfo>,
+}
+
+#[derive(Deserialize)]
+struct StatsResponse {
+    #[serde(default)]
+    result: Vec<StatGroup>,
+}
+
+#[derive(Deserialize)]
+struct StatGroup {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    entries: Vec<StatEntry>,
+}
+
+#[derive(Deserialize)]
+struct StatEntry {
+    id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    id: String,
+    #[serde(default)]
+    result: Vec<String>,
+    #[serde(default)]
+    total: u64,
+}
+
+#[derive(Deserialize)]
+struct FetchResponse {
+    #[serde(default)]
+    result: Vec<Option<FetchEntry>>,
+}
+
+#[derive(Deserialize)]
+struct FetchEntry {
+    listing: FetchListing,
+    item: FetchItem,
+}
+
+#[derive(Deserialize)]
+struct FetchListing {
+    #[serde(default)]
+    indexed: String,
+    #[serde(default)]
+    account: FetchAccount,
+    price: Option<FetchPrice>,
+}
+
+#[derive(Default, Deserialize)]
+struct FetchAccount {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct FetchPrice {
+    amount: f64,
+    currency: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchItem {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    type_line: String,
+    icon: Option<String>,
+    ilvl: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_poe2_item;
+
+    #[test]
+    fn encodes_league_names_with_spaces() {
+        assert_eq!(
+            encode_url_segment("Dawn of the Hunt"),
+            "Dawn%20of%20the%20Hunt"
+        );
+        assert_eq!(encode_url_segment("Standard"), "Standard");
+    }
+
+    #[test]
+    fn builds_trade2_search_payload_from_checked_affixes() {
+        let item = parse_poe2_item(
+            "Item Class: Rings\nRarity: Rare\nDoom Band\nRuby Ring\n--------\n+90(85-95) to maximum Life\n",
+        );
+        let mut index = StatIndex::default();
+        index.insert(
+            Some(AffixKind::Explicit),
+            "# to maximum Life",
+            "explicit.stat_3299347043",
+        );
+
+        let filters = vec![AffixFilter {
+            kind: AffixKind::Explicit,
+            stat_template: "+# to maximum Life".to_string(),
+            min: Some(85.0),
+            max: Some(105.0),
+        }];
+
+        let base_filters = BaseSearchFilters {
+            match_base: true,
+            item_level: Some(NumericBounds {
+                min: Some(75),
+                max: None,
+            }),
+            required_level: Some(NumericBounds {
+                min: Some(50),
+                max: Some(65),
+            }),
+            ..BaseSearchFilters::default()
+        };
+
+        let (payload, unmatched) = build_search_payload(
+            &item,
+            &filters,
+            &base_filters,
+            &index,
+            TradeStatus::Securable,
+        );
+        assert!(unmatched.is_empty());
+        assert_eq!(payload["query"]["status"]["option"], "securable");
+        assert_eq!(
+            payload["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"],
+            75
+        );
+        assert_eq!(
+            payload["query"]["filters"]["req_filters"]["filters"]["lvl"]["min"],
+            50
+        );
+        assert_eq!(
+            payload["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"],
+            65
+        );
+        assert_eq!(payload["query"]["type"], "Ruby Ring");
+        assert!(payload["query"].get("name").is_none());
+        assert_eq!(
+            payload["query"]["stats"][0]["filters"][0]["id"],
+            "explicit.stat_3299347043"
+        );
+        assert_eq!(
+            payload["query"]["stats"][0]["filters"][0]["value"]["min"],
+            85.0
+        );
+        assert_eq!(
+            payload["query"]["stats"][0]["filters"][0]["value"]["max"],
+            105.0
+        );
+    }
+
+    #[test]
+    fn resolves_poecdn_relative_and_absolute_icon_urls() {
+        assert_eq!(
+            resolve_poecdn_url("/gen/image/divine.png").as_deref(),
+            Some("https://web.poecdn.com/gen/image/divine.png")
+        );
+        assert_eq!(
+            resolve_poecdn_url("https://web.poecdn.com/gen/image/exalt.png").as_deref(),
+            Some("https://web.poecdn.com/gen/image/exalt.png")
+        );
+        assert_eq!(resolve_poecdn_url(""), None);
+    }
+
+    #[test]
+    fn builds_poe2_trade_website_url() {
+        assert_eq!(
+            trade_website_url("Dawn of the Hunt", "AbCd1234"),
+            "https://www.pathofexile.com/trade2/search/poe2/Dawn%20of%20the%20Hunt/AbCd1234"
+        );
+    }
+
+    #[test]
+    fn matches_stats_across_sign_plural_scope_and_kind_variants() {
+        let mut index = StatIndex::default();
+        index.insert(
+            Some(AffixKind::Explicit),
+            "#% to Fire Resistance",
+            "explicit.stat_3372524247",
+        );
+        index.insert(
+            Some(AffixKind::Fractured),
+            "#% to Fire Resistance",
+            "fractured.stat_3372524247",
+        );
+        index.insert(
+            Some(AffixKind::Explicit),
+            "Has # Charm Slot",
+            "explicit.stat_1416292992",
+        );
+        index.insert(
+            Some(AffixKind::Explicit),
+            "#% increased Armour (Local)",
+            "explicit.stat_1062208444",
+        );
+        index.insert(
+            Some(AffixKind::Explicit),
+            "Legacy of Sulphur",
+            "explicit.stat_264262054|13",
+        );
+
+        assert_eq!(
+            index.lookup(AffixKind::Explicit, "+#% to Fire Resistance"),
+            Some(StatMatch {
+                id: "explicit.stat_3372524247",
+                negated: false,
+            })
+        );
+        assert_eq!(
+            index.lookup(AffixKind::Fractured, "+#% to Fire Resistance"),
+            Some(StatMatch {
+                id: "fractured.stat_3372524247",
+                negated: false,
+            })
+        );
+        assert_eq!(
+            index.lookup(AffixKind::Explicit, "Has # Charm Slots"),
+            Some(StatMatch {
+                id: "explicit.stat_1416292992",
+                negated: false,
+            })
+        );
+        assert_eq!(
+            index.lookup(AffixKind::Explicit, "#% increased Armour"),
+            Some(StatMatch {
+                id: "explicit.stat_1062208444",
+                negated: false,
+            })
+        );
+        assert_eq!(
+            index.lookup(AffixKind::Explicit, "Legacy of Sulphur"),
+            Some(StatMatch {
+                id: "explicit.stat_264262054|13",
+                negated: false,
+            })
+        );
+    }
+
+    #[test]
+    fn matches_inverse_polarity_stats_and_negates_swaps_bounds() {
+        let mut index = StatIndex::default();
+        index.insert(
+            Some(AffixKind::Explicit),
+            "#% increased Mana Recovery from Flasks",
+            "explicit.stat_2222186378",
+        );
+        index.insert(
+            Some(AffixKind::Explicit),
+            "#% reduced Attribute Requirements",
+            "explicit.stat_3639275092",
+        );
+
+        // Direct "reduced" stat in API stays non-negated.
+        assert_eq!(
+            index.lookup(AffixKind::Explicit, "#% reduced Attribute Requirements"),
+            Some(StatMatch {
+                id: "explicit.stat_3639275092",
+                negated: false,
+            })
+        );
+
+        // Inverted "reduced" stat maps to the canonical "increased" ID with negated = true.
+        assert_eq!(
+            index.lookup(
+                AffixKind::Explicit,
+                "#% reduced Mana Recovery from Flasks"
+            ),
+            Some(StatMatch {
+                id: "explicit.stat_2222186378",
+                negated: true,
+            })
+        );
+
+        // Substring words like "useless" are not rewritten.
+        assert_eq!(invert_stat_polarity("useless flask"), None);
+
+        let item = parse_poe2_item(
+            "Item Class: Mana Flasks\nRarity: Unique\nLavianga's Spirits\nUltimate Mana Flask\n",
+        );
+        let filters = vec![AffixFilter {
+            kind: AffixKind::Explicit,
+            stat_template: "#% reduced Mana Recovery from Flasks".to_string(),
+            min: Some(30.0),
+            max: Some(50.0),
+        }];
+
+        let (payload, unmatched) = build_search_payload(
+            &item,
+            &filters,
+            &BaseSearchFilters::default(),
+            &index,
+            TradeStatus::Available,
+        );
+        assert!(unmatched.is_empty());
+        assert_eq!(
+            payload["query"]["stats"][0]["filters"][0]["id"],
+            "explicit.stat_2222186378"
+        );
+        assert_eq!(
+            payload["query"]["stats"][0]["filters"][0]["value"]["min"],
+            -50.0
+        );
+        assert_eq!(
+            payload["query"]["stats"][0]["filters"][0]["value"]["max"],
+            -30.0
+        );
+    }
+
+    #[test]
+    fn rejects_search_when_all_checked_filters_are_unmatched() {
+        let limiter = Arc::new(RateLimiter::new());
+        let client = TradeClient::new(&TradeConfig::default(), limiter);
+        let item = parse_poe2_item(
+            "Item Class: Belts\nRarity: Unique\nExample Belt\nUtility Belt\n",
+        );
+        let filters = vec![AffixFilter {
+            kind: AffixKind::Explicit,
+            stat_template: "Nonexistent Stat Line".to_string(),
+            min: None,
+            max: None,
+        }];
+        let err = client
+            .search_and_fetch(
+                "Standard",
+                &item,
+                &filters,
+                &BaseSearchFilters::default(),
+                &StatIndex::default(),
+                10,
+                TradeStatus::Available,
+            )
+            .expect_err("expected unmatched filters error");
+        assert!(matches!(err, TradeError::UnmatchedFilters { .. }));
+    }
+
+    #[test]
+    fn formats_icon_cache_filenames_and_static_slugs() {
+        assert_eq!(
+            sanitize_icon_cache_filename("unique:kalandra's touch"),
+            "unique_kalandra_s_touch"
+        );
+        assert_eq!(static_icon_slug("Desert Rune"), "desert-rune");
+        assert_eq!(
+            static_icon_slug("Hedgewitch Assandra's Rune of Wisdom"),
+            "hedgewitch-assandras-rune-of-wisdom"
+        );
+    }
+
+    #[test]
+    fn uses_category_and_equipment_filters_when_match_base_is_unchecked() {
+        let item = parse_poe2_item(
+            "Item Class: Body Armours\nRarity: Rare\nDoom Coat\nExpert Hexer's Robe\n--------\nEnergy Shield: 350\n",
+        );
+        let base_filters = BaseSearchFilters {
+            match_base: false,
+            energy_shield: Some(NumericBounds {
+                min: Some(300),
+                max: None,
+            }),
+            quality: Some(NumericBounds {
+                min: Some(20),
+                max: None,
+            }),
+            ..BaseSearchFilters::default()
+        };
+
+        let (payload, unmatched) = build_search_payload(
+            &item,
+            &[],
+            &base_filters,
+            &StatIndex::default(),
+            TradeStatus::Available,
+        );
+        assert!(unmatched.is_empty());
+        assert!(payload["query"].get("type").is_none());
+        assert_eq!(
+            payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+            "armour.chest"
+        );
+        assert_eq!(
+            payload["query"]["filters"]["type_filters"]["filters"]["quality"]["min"],
+            20
+        );
+        assert_eq!(
+            payload["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"],
+            300
+        );
+    }
+}
