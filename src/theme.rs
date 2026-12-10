@@ -126,6 +126,11 @@ window.poe2-toast-window {{
     margin-bottom: 4px;
 }}
 
+.poe2-item-left-col {{
+    border-right: 1px solid alpha({bg3}, 0.80);
+    padding-right: 12px;
+}}
+
 .poe2-overlay-item-text {{
     color: {fg1};
     font-family: monospace;

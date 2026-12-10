@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CheckButton, Entry, Grid, Image, Label, Orientation, PolicyType,
-    ScrolledWindow, Separator, SizeGroup, SizeGroupMode, Stack, StackTransitionType, gdk, glib,
+    ScrolledWindow, Separator, Stack, StackTransitionType, gdk, glib,
 };
 use tracing::warn;
 
@@ -148,7 +148,7 @@ struct CurrencyState {
 }
 
 pub struct ItemView {
-    root: GtkBox,
+    root: Grid,
     icon_frame: GtkBox,
     icon_image: Image,
     icon_placeholder: Label,
@@ -172,23 +172,22 @@ impl ItemView {
         on_search: Rc<dyn Fn(ParsedItem, Vec<AffixFilter>, BaseSearchFilters)>,
         on_currency_lookup: Rc<dyn Fn(String, String, u32, bool)>,
     ) -> Self {
-        // Two equal 50/50 columns separated by a crisp 1px vertical divider.
-        let root = GtkBox::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(12)
+        // 60/40 horizontal split via a 5-column homogeneous grid (3 cols item, 2 cols results).
+        let root = Grid::builder()
+            .column_homogeneous(true)
+            .column_spacing(12)
+            .hexpand(true)
             .vexpand(true)
             .build();
 
-        let column_size_group = SizeGroup::new(SizeGroupMode::Horizontal);
-
-        // Left column (50%): item image + name/level header, separator, grouped affixes, Search button.
+        // Left column (60%): item image + name/level header, base properties, grouped affixes, Search button.
         let left_col = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(8)
             .hexpand(true)
             .vexpand(true)
             .build();
-        column_size_group.add_widget(&left_col);
+        left_col.add_css_class("poe2-item-left-col");
 
         let top_section = GtkBox::builder()
             .orientation(Orientation::Vertical)
@@ -272,14 +271,13 @@ impl ItemView {
         left_col.append(&affixes_scroll);
         left_col.append(&search_btn);
 
-        // Right column (50%): match summary + scrollable search results list + Open in website button.
+        // Right column (40%): match summary + scrollable search results list + Open in website button.
         let right_col = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(8)
             .hexpand(true)
             .vexpand(true)
             .build();
-        column_size_group.add_widget(&right_col);
 
         let status_label = Label::builder()
             .xalign(0.0)
@@ -328,12 +326,8 @@ impl ItemView {
         right_col.append(&results_stack);
         right_col.append(&open_web_btn);
 
-        let divider = Separator::new(Orientation::Vertical);
-        divider.add_css_class("poe2-vertical-separator");
-
-        root.append(&left_col);
-        root.append(&divider);
-        root.append(&right_col);
+        root.attach(&left_col, 0, 0, 3, 1);
+        root.attach(&right_col, 3, 0, 2, 1);
 
         let base_controls: Rc<RefCell<BasePropertyControls>> =
             Rc::new(RefCell::new(BasePropertyControls::default()));
@@ -395,7 +389,7 @@ impl ItemView {
         }
     }
 
-    pub fn widget(&self) -> &GtkBox {
+    pub fn widget(&self) -> &Grid {
         &self.root
     }
 

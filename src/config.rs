@@ -243,7 +243,7 @@ impl Default for ClipboardConfig {
 impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
-            width_percent: 50,
+            width_percent: 60,
             height_percent: 80,
             fallback_width: 640,
             fallback_height: 640,
@@ -529,7 +529,7 @@ mod tests {
             );
             assert_eq!(cfg.clipboard.poll_timeout_ms, 600);
             assert_eq!(cfg.clipboard.poll_interval_ms, 25);
-            assert_eq!(cfg.overlay.width_percent, 50);
+            assert_eq!(cfg.overlay.width_percent, 60);
             assert_eq!(cfg.overlay.height_percent, 80);
             assert_eq!(cfg.overlay.fallback_width, 640);
             assert_eq!(cfg.overlay.fallback_height, 640);
