@@ -280,6 +280,13 @@ progressbar.poe2-rate-red progress {{
     background-color: {red};
 }}
 
+.poe2-item-top-section {{
+    background-color: alpha({bg1}, 0.52);
+    border-radius: 8px;
+    border-bottom: 1px solid alpha({bg3}, 0.90);
+    padding: 10px;
+}}
+
 .poe2-item-icon-frame {{
     background-color: alpha({bg1}, 0.80);
     border: 1px solid {bg3};

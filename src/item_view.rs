@@ -5,9 +5,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, ContentFit, DropDown, Entry, Grid, Image, Label,
-    Orientation, Picture, PolicyType, ScrolledWindow, Separator, SizeGroup, SizeGroupMode,
-    ToggleButton, gdk, glib,
+    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, Grid, Image, Label, Orientation,
+    PolicyType, ScrolledWindow, Separator, SizeGroup, SizeGroupMode, ToggleButton, gdk, glib,
 };
 use tracing::warn;
 
@@ -17,7 +16,9 @@ use crate::trade::{
     TradeSearchResult, exchange_website_url, trade_website_url,
 };
 
-const ITEM_ICON_FRAME_SIZE: i32 = 128;
+const ITEM_ICON_MIN_HEIGHT: i32 = 96;
+const ITEM_ICON_MIN_WIDTH: i32 = 72;
+const ITEM_ICON_MAX_WIDTH: i32 = 200;
 const CURRENCY_ICON_PIXEL_SIZE: i32 = 22;
 
 const QUOTE_CURRENCIES: [(&str, &str); 3] = [
@@ -161,9 +162,11 @@ struct CurrencyState {
 
 pub struct ItemView {
     root: GtkBox,
-    icon_image: Picture,
+    icon_frame: GtkBox,
+    icon_image: Image,
     icon_placeholder: Label,
     item_meta_box: GtkBox,
+    base_props_box: GtkBox,
     base_controls: Rc<RefCell<BasePropertyControls>>,
     currency_state: Rc<RefCell<Option<CurrencyState>>>,
     on_exchange_search: Rc<dyn Fn(String, String, u32)>,
@@ -200,6 +203,12 @@ impl ItemView {
             .build();
         column_size_group.add_widget(&left_col);
 
+        let top_section = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(8)
+            .build();
+        top_section.add_css_class("poe2-item-top-section");
+
         let item_header_box = GtkBox::builder()
             .orientation(Orientation::Horizontal)
             .spacing(12)
@@ -208,20 +217,19 @@ impl ItemView {
         let icon_frame = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .halign(Align::Start)
-            .valign(Align::Fill)
-            .width_request(ITEM_ICON_FRAME_SIZE)
-            .height_request(ITEM_ICON_FRAME_SIZE)
+            .valign(Align::Center)
+            .width_request(ITEM_ICON_MIN_HEIGHT)
+            .height_request(ITEM_ICON_MIN_HEIGHT)
             .hexpand(false)
             .vexpand(false)
             .build();
         icon_frame.add_css_class("poe2-item-icon-frame");
 
-        // Picture with ContentFit::Contain scales smoothly to match the header height without distorting aspect ratio.
-        let icon_image = Picture::builder()
-            .content_fit(ContentFit::Contain)
-            .can_shrink(true)
-            .halign(Align::Fill)
-            .valign(Align::Fill)
+        // Image::pixel_size is dynamically synced to item_meta_box's exact height so the icon never stretches the header.
+        let icon_image = Image::builder()
+            .pixel_size(ITEM_ICON_MIN_HEIGHT - 10)
+            .halign(Align::Center)
+            .valign(Align::Center)
             .hexpand(true)
             .vexpand(true)
             .visible(false)
@@ -248,6 +256,15 @@ impl ItemView {
         item_header_box.append(&icon_frame);
         item_header_box.append(&item_meta_box);
 
+        let base_props_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(4)
+            .visible(false)
+            .build();
+
+        top_section.append(&item_header_box);
+        top_section.append(&base_props_box);
+
         let affixes_box = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(5)
@@ -264,7 +281,7 @@ impl ItemView {
         search_btn.add_css_class("poe2-btn-primary");
         search_btn.set_hexpand(true);
 
-        left_col.append(&item_header_box);
+        left_col.append(&top_section);
         left_col.append(&affixes_scroll);
         left_col.append(&search_btn);
 
@@ -354,9 +371,11 @@ impl ItemView {
 
         Self {
             root,
+            icon_frame,
             icon_image,
             icon_placeholder,
             item_meta_box,
+            base_props_box,
             base_controls,
             currency_state,
             on_exchange_search,
@@ -396,6 +415,8 @@ impl ItemView {
         *self.last_web_url.borrow_mut() = None;
         self.open_web_btn.set_sensitive(false);
         clear_box(&self.item_meta_box);
+        clear_box(&self.base_props_box);
+        self.base_props_box.set_visible(false);
         clear_box(&self.affixes_box);
         *self.affix_rows.borrow_mut() = Vec::new();
         *self.base_controls.borrow_mut() = BasePropertyControls::default();
@@ -478,6 +499,7 @@ impl ItemView {
             quote_dropdown,
         });
         *self.current_item.borrow_mut() = Some(item);
+        self.sync_icon_frame_size(None);
         self.set_status("Fetching live exchange rates...", false);
     }
 
@@ -488,6 +510,8 @@ impl ItemView {
         *self.last_web_url.borrow_mut() = None;
         self.open_web_btn.set_sensitive(false);
         clear_box(&self.item_meta_box);
+        clear_box(&self.base_props_box);
+        self.base_props_box.set_visible(false);
         clear_box(&self.affixes_box);
 
         // Populate item name/base and configurable Item Level / Required Level next to icon.
@@ -595,10 +619,12 @@ impl ItemView {
         });
 
         if prop_idx > 0 {
-            self.affixes_box.append(&props_grid);
+            self.base_props_box.append(&props_grid);
+            self.base_props_box.set_visible(true);
         }
 
         *self.base_controls.borrow_mut() = controls;
+        self.sync_icon_frame_size(None);
 
         // Group affixes into visibly separated sections with centered titles.
         let sections: [(&str, AffixSlot); 6] = [
@@ -647,10 +673,40 @@ impl ItemView {
     pub fn set_icon_bytes(&self, bytes: &[u8]) {
         let gbytes = glib::Bytes::from(bytes);
         if let Ok(texture) = gdk::Texture::from_bytes(&gbytes) {
+            let aspect = if texture.height() > 0 {
+                Some(texture.width() as f64 / texture.height() as f64)
+            } else {
+                None
+            };
+            self.sync_icon_frame_size(aspect);
             self.icon_image.set_paintable(Some(&texture));
             self.icon_image.set_visible(true);
             self.icon_placeholder.set_visible(false);
         }
+    }
+
+    fn sync_icon_frame_size(&self, texture_aspect: Option<f64>) {
+        let (_, natural_h, _, _) = self.item_meta_box.measure(Orientation::Vertical, -1);
+        let target_h = natural_h.max(ITEM_ICON_MIN_HEIGHT);
+        let inner_h = (target_h - 10).max(48);
+        let (target_w, pixel_size) = match texture_aspect {
+            Some(aspect) if aspect > 0.0 => {
+                let desired_w = ((inner_h as f64) * aspect)
+                    .round()
+                    .clamp(ITEM_ICON_MIN_WIDTH as f64, ITEM_ICON_MAX_WIDTH as f64)
+                    as i32;
+                let frame_w = (desired_w + 10).clamp(ITEM_ICON_MIN_WIDTH, ITEM_ICON_MAX_WIDTH);
+                // Image::pixel_size bounds the longest side; using max(inner_h, desired_w) fills target_h exactly.
+                (frame_w, inner_h.max(desired_w))
+            }
+            _ => (
+                target_h.clamp(ITEM_ICON_MIN_WIDTH, ITEM_ICON_MIN_HEIGHT + 32),
+                inner_h,
+            ),
+        };
+        self.icon_frame.set_height_request(target_h);
+        self.icon_frame.set_width_request(target_w);
+        self.icon_image.set_pixel_size(pixel_size);
     }
 
     pub fn clear_icon(&self) {
