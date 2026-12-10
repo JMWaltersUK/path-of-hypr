@@ -18,8 +18,17 @@ const ACTIVE_WINDOW_QUERY: &str = "j/activewindow";
 const RELOAD_COMMAND: &str = "reload";
 const DISPATCH_OK_RESPONSE: &str = "ok";
 const HYPR_MODULE_SUBPATH: &str = "hypr/config/path-of-hypr.lua";
-const COPY_SHORTCUT_MODS: &str = "CTRL ALT";
-const COPY_SHORTCUT_KEY: &str = "c";
+
+// Explicit key-state sequence ensures XWayland/Wine sees real Control_L and Alt_L press/release
+// events regardless of which modifier the user bound to trigger the overlay.
+const COPY_KEY_SEQUENCE: [(&str, &str, &str); 6] = [
+    ("", "Control_L", "down"),
+    ("CTRL", "Alt_L", "down"),
+    ("CTRL ALT", "c", "down"),
+    ("CTRL ALT", "c", "up"),
+    ("CTRL", "Alt_L", "up"),
+    ("", "Control_L", "up"),
+];
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -111,17 +120,35 @@ impl HyprlandClient {
     }
 
     pub fn send_copy_shortcut(&self, window_address: &str) -> Result<(), IpcError> {
-        let command =
-            format_sendshortcut_command(COPY_SHORTCUT_MODS, COPY_SHORTCUT_KEY, window_address);
-        let response = send_socket_command(&self.socket_path, &command, self.timeout)?;
-        let trimmed = response.trim();
-        if trimmed == DISPATCH_OK_RESPONSE {
-            Ok(())
-        } else {
-            Err(IpcError::DispatchFailed {
-                response: trimmed.to_string(),
-            })
+        for (mods, key, state) in COPY_KEY_SEQUENCE {
+            let command = format_send_key_state_command(mods, key, state, window_address);
+            let response = send_socket_command(&self.socket_path, &command, self.timeout)?;
+            let trimmed = response.trim();
+            if trimmed != DISPATCH_OK_RESPONSE {
+                return Err(IpcError::DispatchFailed {
+                    response: trimmed.to_string(),
+                });
+            }
         }
+        Ok(())
+    }
+
+    pub fn release_modifier(
+        &self,
+        modifier: HoldModifier,
+        window_address: &str,
+    ) -> Result<(), IpcError> {
+        for key in modifier_release_keys(modifier) {
+            let command = format_send_key_state_command("", key, "up", window_address);
+            let response = send_socket_command(&self.socket_path, &command, self.timeout)?;
+            let trimmed = response.trim();
+            if trimmed != DISPATCH_OK_RESPONSE {
+                return Err(IpcError::DispatchFailed {
+                    response: trimmed.to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn reload(&self) -> Result<(), IpcError> {
@@ -314,17 +341,36 @@ pub fn update_hyprland_lua_bind(
     let Some(updated) = update_lua_trigger_bind(&original, modifier, trigger_key) else {
         return Ok(false);
     };
+    if updated == original {
+        return Ok(false);
+    }
 
     fs::write(&path, updated).map_err(|source| IpcError::LuaConfigIo { path, source })?;
     Ok(true)
 }
 
-pub fn format_sendshortcut_command(mods: &str, key: &str, window_address: &str) -> String {
+pub fn modifier_release_keys(modifier: HoldModifier) -> &'static [&'static str] {
+    match modifier {
+        HoldModifier::Ctrl => &["Control_L", "Control_R"],
+        HoldModifier::Alt => &["Alt_L", "Alt_R"],
+        HoldModifier::Shift => &["Shift_L", "Shift_R"],
+        HoldModifier::Super => &["Super_L", "Super_R"],
+        HoldModifier::None => &[],
+    }
+}
+
+pub fn format_send_key_state_command(
+    mods: &str,
+    key: &str,
+    state: &str,
+    window_address: &str,
+) -> String {
     // Hyprland 0.55+ evaluates `dispatch ...` IPC commands as `hl.dispatch(...)` Lua code.
     format!(
-        "dispatch hl.dsp.send_shortcut({{ mods = \"{}\", key = \"{}\", window = \"address:{}\" }})",
+        "dispatch hl.dsp.send_key_state({{ mods = \"{}\", key = \"{}\", state = \"{}\", window = \"address:{}\" }})",
         escape_lua_string(mods),
         escape_lua_string(key),
+        escape_lua_string(state),
         escape_lua_string(window_address)
     )
 }
@@ -477,11 +523,16 @@ mod tests {
     }
 
     #[test]
-    fn formats_sendshortcut_command_for_target_address() {
+    fn formats_send_key_state_command_for_target_address() {
         assert_eq!(
-            format_sendshortcut_command("CTRL ALT", "c", "0x55b73d7be770"),
-            "dispatch hl.dsp.send_shortcut({ mods = \"CTRL ALT\", key = \"c\", window = \"address:0x55b73d7be770\" })"
+            format_send_key_state_command("CTRL ALT", "c", "down", "0x55b73d7be770"),
+            "dispatch hl.dsp.send_key_state({ mods = \"CTRL ALT\", key = \"c\", state = \"down\", window = \"address:0x55b73d7be770\" })"
         );
+        assert_eq!(
+            modifier_release_keys(HoldModifier::Ctrl),
+            &["Control_L", "Control_R"]
+        );
+        assert_eq!(modifier_release_keys(HoldModifier::None), &[] as &[&str]);
     }
 
     #[test]

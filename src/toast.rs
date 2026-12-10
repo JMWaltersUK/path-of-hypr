@@ -44,7 +44,8 @@ impl ToastOverlay {
 
         let card = GtkBox::builder()
             .orientation(Orientation::Horizontal)
-            .halign(Align::Center)
+            .hexpand(true)
+            .halign(Align::Fill)
             .valign(Align::Center)
             .build();
         card.add_css_class("poe2-toast-card");
@@ -52,6 +53,9 @@ impl ToastOverlay {
         let label = Label::builder()
             .wrap(true)
             .max_width_chars(56)
+            .hexpand(true)
+            .halign(Align::Center)
+            .valign(Align::Center)
             .xalign(0.5)
             .justify(gtk4::Justification::Center)
             .can_focus(false)
