@@ -1200,11 +1200,23 @@ impl TradeClient {
         let retry_after = parse_retry_after(response);
 
         if response.status().as_u16() == 429 {
+            let rate_headers: Vec<(String, String)> = headers
+                .iter()
+                .filter_map(|(k, v)| {
+                    let name = k.as_str().to_ascii_lowercase();
+                    if name.starts_with("x-rate-limit") || name == "retry-after" || name == "server" {
+                        Some((name, v.to_str().unwrap_or("<non-utf8>").to_string()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             warn!(
                 policy = %policy,
                 fallback_policy = %fallback_policy,
                 retry_after = ?retry_after,
                 rules = ?rule_pairs,
+                headers = ?rate_headers,
                 "received HTTP 429 from PoE 2 Trade API"
             );
         }

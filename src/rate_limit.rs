@@ -11,6 +11,8 @@ use tracing::warn;
 pub const POLICY_SEARCH: &str = "trade-search-request-limit";
 pub const POLICY_FETCH: &str = "trade-fetch-request-limit";
 pub const POLICY_EXCHANGE: &str = "trade-exchange-request-limit";
+const POLICY_ICON_PRELOAD: &str = "internal-icon-preload";
+const ICON_PRELOAD_MAX_OVERALL_RATIO: f64 = 0.35;
 const STATE_FILE_NAME: &str = "rate_limit_state.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +200,49 @@ impl RateLimiter {
 
     pub fn try_acquire(&self, policy: &str) -> Result<f64, RateLimitBlocked> {
         self.try_acquire_at(Instant::now(), policy)
+    }
+
+    /// Strict internal budget for cosmetic background icon preloads so rapid overlay opens
+    /// can never push GGG API usage out of the Green zone or trip edge burst limits.
+    pub fn try_acquire_icon_preload(&self) -> bool {
+        self.try_acquire_icon_preload_at(Instant::now())
+    }
+
+    fn try_acquire_icon_preload_at(&self, now: Instant) -> bool {
+        let mut state = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        prune_all(&mut state, now);
+
+        if let Some(until) = state.blocked_until {
+            if now < until {
+                return false;
+            }
+            state.blocked_until = None;
+        }
+
+        if current_max_ratio(&state) >= ICON_PRELOAD_MAX_OVERALL_RATIO {
+            return false;
+        }
+
+        if let Some(buckets) = state.policies.get(POLICY_ICON_PRELOAD) {
+            for bucket in buckets {
+                if bucket.effective_hits() >= bucket.max_hits {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(buckets) = state.policies.get_mut(POLICY_ICON_PRELOAD) {
+            for bucket in buckets {
+                bucket.hits.push_back(now);
+            }
+        }
+
+        self.persist_state(&state, now);
+        true
     }
 
     fn check_available_at(&self, now: Instant, policy: &str) -> Result<(), RateLimitBlocked> {
@@ -414,6 +459,11 @@ fn default_limiter_state() -> LimiterState {
         POLICY_EXCHANGE.to_string(),
         vec![Bucket::new(3, 10), Bucket::new(10, 60), Bucket::new(20, 300)],
     );
+    // Internal-only pacing for cosmetic icon preloads: max 1/6s, 4/min, 8/5min.
+    policies.insert(
+        POLICY_ICON_PRELOAD.to_string(),
+        vec![Bucket::new(1, 6), Bucket::new(4, 60), Bucket::new(8, 300)],
+    );
     LimiterState {
         policies,
         blocked_until: None,
@@ -555,8 +605,9 @@ fn prune_all(state: &mut LimiterState, now: Instant) {
 fn current_max_ratio(state: &LimiterState) -> f64 {
     state
         .policies
-        .values()
-        .flatten()
+        .iter()
+        .filter(|(policy, _)| policy.as_str() != POLICY_ICON_PRELOAD)
+        .flat_map(|(_, buckets)| buckets.iter())
         .map(Bucket::ratio)
         .fold(0.0f64, f64::max)
         .clamp(0.0, 1.0)
@@ -692,5 +743,33 @@ mod tests {
         assert_eq!(expired_snap.blocked_remaining_secs, None);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn internal_icon_preload_enforces_spacing_and_green_zone_guard() {
+        let limiter = RateLimiter::new();
+        let start = Instant::now();
+
+        // First preload allowed; immediate second blocked by 1/6s spacing.
+        assert!(limiter.try_acquire_icon_preload_at(start));
+        assert!(!limiter.try_acquire_icon_preload_at(start + Duration::from_secs(2)));
+        // Internal preload hits must not inflate the user-facing GGG rate limit bar.
+        assert_eq!(limiter.snapshot_at(start).ratio, 0.0);
+
+        // After 6s, allowed again up to 4/min.
+        assert!(limiter.try_acquire_icon_preload_at(start + Duration::from_secs(7)));
+        assert!(limiter.try_acquire_icon_preload_at(start + Duration::from_secs(14)));
+        assert!(limiter.try_acquire_icon_preload_at(start + Duration::from_secs(21)));
+        assert!(!limiter.try_acquire_icon_preload_at(start + Duration::from_secs(28)));
+
+        // If GGG usage reaches >= 35%, icon preloads are paused immediately.
+        let later = start + Duration::from_secs(90);
+        limiter.update_policy_from_headers_at(
+            later,
+            POLICY_SEARCH,
+            &[("30:300:600", "11:300:0")],
+            None,
+        );
+        assert!(!limiter.try_acquire_icon_preload_at(later));
     }
 }

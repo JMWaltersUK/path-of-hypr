@@ -463,12 +463,10 @@ fn spawn_item_icon_fetch(state: &DaemonState, item: ParsedItem, icon_key: String
             let icon_url = if let Some(url) = static_url {
                 Some(url)
             } else if preload_icons && !league.trim().is_empty() {
-                let snap = limiter.snapshot();
-                if snap.blocked_remaining_secs.is_some() || snap.ratio >= 0.50 {
+                if !limiter.try_acquire_icon_preload() {
                     debug!(
-                        ratio = snap.ratio,
                         key = %icon_key,
-                        "skipping background trade icon lookup to preserve rate limit headroom"
+                        "skipping background trade icon preload (internal icon budget reached)"
                     );
                     None
                 } else {
